@@ -29,6 +29,15 @@ package() {
   install -Dm644 "${ALONIX_SRC_DIR}/desktop/defaults/hyprland.toml" "${pkgdir}/usr/share/alonix/defaults/hyprland.toml"
   install -Dm644 "${ALONIX_SRC_DIR}/desktop/hypr/edit_here/hyprland.lua" "${pkgdir}/usr/share/alonix/hypr/edit_here/hyprland.lua"
 
+  install -Dm644 "${ALONIX_SRC_DIR}/desktop/skel/.config/hypr/hyprland.lua" "${pkgdir}/usr/share/alonix/skel/.config/hypr/hyprland.lua"
+  install -Dm644 "${ALONIX_SRC_DIR}/desktop/skel/.config/hypr/hyprland.conf" "${pkgdir}/usr/share/alonix/skel/.config/hypr/hyprland.conf"
+  install -Dm644 "${ALONIX_SRC_DIR}/desktop/hypr/edit_here/hyprland.lua" "${pkgdir}/usr/share/alonix/skel/.config/hypr/edit_here/hyprland.lua"
+  install -Dm644 "${ALONIX_SRC_DIR}/desktop/skel/.config/hypr/edit_here/alonix_keybinds.conf" "${pkgdir}/usr/share/alonix/skel/.config/hypr/edit_here/alonix_keybinds.conf"
+  install -Dm644 "${ALONIX_SRC_DIR}/desktop/skel/.config/waybar/config.jsonc" "${pkgdir}/usr/share/alonix/skel/.config/waybar/config.jsonc"
+  install -Dm644 "${ALONIX_SRC_DIR}/desktop/skel/.config/waybar/style.css" "${pkgdir}/usr/share/alonix/skel/.config/waybar/style.css"
+  install -Dm644 "${ALONIX_SRC_DIR}/desktop/skel/.config/rofi/config.rasi" "${pkgdir}/usr/share/alonix/skel/.config/rofi/config.rasi"
+  install -Dm644 "${ALONIX_SRC_DIR}/desktop/skel/.config/kitty/kitty.conf" "${pkgdir}/usr/share/alonix/skel/.config/kitty/kitty.conf"
+
   install -Dm644 "${ALONIX_SRC_DIR}/packs/midnight-ember/pack.toml" "${pkgdir}/usr/share/alonix/packs/midnight-ember/pack.toml"
   install -Dm644 "${ALONIX_SRC_DIR}/packs/midnight-ember/settings/kitty.toml" "${pkgdir}/usr/share/alonix/packs/midnight-ember/settings/kitty.toml"
 

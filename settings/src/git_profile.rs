@@ -26,6 +26,12 @@ pub fn init_profile(paths: &AlonixPaths) -> io::Result<()> {
     fs::create_dir_all(paths.profile_dir.join("overrides"))?;
     fs::create_dir_all(paths.profile_dir.join("machines").join(&paths.machine_id))?;
 
+    // Seed missing desktop configs from /usr/share/alonix/skel/.config without overwriting user edits
+    let skel_cfg = paths.system_dir.join("skel/.config");
+    if skel_cfg.exists() {
+        seed_missing_dir(&skel_cfg, &paths.config_dir)?;
+    }
+
     if !paths.profile_dir.join(".git").exists() {
         run_git(&paths.profile_dir, &["init", "-b", "main"])?;
         run_git(&paths.profile_dir, &["config", "user.name", "Alonix User"])?;
@@ -37,13 +43,31 @@ pub fn init_profile(paths: &AlonixPaths) -> io::Result<()> {
             &paths.profile_dir.join(".gitignore"),
             b"*.lock\n*.tmp.*\n",
         )?;
-        let state = ProfileState::load(&paths.profile_state_file())?;
+        let mut state = ProfileState::load(&paths.profile_state_file())?;
+        for t in SUPPORTED_TARGETS {
+            let _ = render_target(paths, &mut state, t);
+        }
         state.save(&paths.profile_state_file())?;
         run_git(&paths.profile_dir, &["add", "-A"])?;
         run_git(
             &paths.profile_dir,
             &["commit", "-m", "Initialize My Alonix profile"],
         )?;
+    }
+    Ok(())
+}
+
+fn seed_missing_dir(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let sp = entry.path();
+        let dp = dst.join(entry.file_name());
+        if sp.is_dir() {
+            seed_missing_dir(&sp, &dp)?;
+        } else if !dp.exists() {
+            fs::copy(&sp, &dp)?;
+        }
     }
     Ok(())
 }

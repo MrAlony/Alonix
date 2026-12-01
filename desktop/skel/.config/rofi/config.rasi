@@ -1,0 +1,39 @@
+configuration {
+  modi: "drun,run";
+  show-icons: true;
+  font: "DejaVu Sans Mono 12";
+}
+
+* {
+  bg: #11111be6;
+  fg: #cdd6f4;
+  accent: #ff9e64;
+  background-color: transparent;
+  text-color: @fg;
+}
+
+window {
+  background-color: @bg;
+  border: 2px;
+  border-color: @accent;
+  border-radius: 12px;
+  width: 600px;
+  padding: 16px;
+}
+
+inputbar {
+  padding: 8px 12px;
+  border-radius: 8px;
+  background-color: #1e1e2e;
+}
+
+listview {
+  lines: 8;
+  padding: 8px 0 0 0;
+}
+
+element selected {
+  background-color: @accent;
+  text-color: #11111b;
+  border-radius: 6px;
+}
