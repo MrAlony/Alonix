@@ -1,0 +1,2037 @@
+#!/usr/bin/python3
+"""Desktop controls for this workstation's shared Windows installation."""
+
+import argparse
+import fcntl
+import html
+import json
+import os
+import re
+import selectors
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+TITLE = "Windows in Dusky"
+GPU_TITLE = "Dusky GPU"
+DOMAIN = "4c4c4544-004e-3810-8048-b8c04f335433"
+VM = "win11-baremetal"
+PCI = Path("/sys/bus/pci/devices/0000:01:00.0")
+AUDIO = PCI.with_suffix(".1")
+UPSTREAM = Path.home() / "user_scripts/dusky_vm/passthrough/windows/50_win.py"
+RUNTIME = Path(os.environ["XDG_RUNTIME_DIR"])
+VIEWER = "windows-in-dusky-viewer"
+HOST_LOG = "dusky-rtx-handoff"
+ENV = {**os.environ, "LC_ALL": "C"}
+APP_NAMES = {"glxgears": "glxgears", "firefox": "Firefox", "zen": "Zen Browser",
+             "blender": "Blender", "steam": "Steam"}
+HOST_GPUS = {"nvidia", "vfio-pci"}
+GPU_FUNCTIONS = (0, 1)
+POWER_HOOK = "/etc/libvirt/hooks/qemu.d/80-dusky-rtx-handoff"
+RTX_UNAVAILABLE = Path("/run/dusky-rtx-unavailable")
+RTX_PARKED = Path("/run/dusky-rtx-parked")
+INTEL_RENDER = Path("/dev/dri/by-path/pci-0000:00:02.0-render")
+INTEL_CARD = INTEL_RENDER.with_name("pci-0000:00:02.0-card")
+INTEL_ICD = Path("/usr/share/vulkan/icd.d/intel_icd.json")
+MESA_EGL = Path("/usr/share/glvnd/egl_vendor.d/50_mesa.json")
+PREFS_FILE = Path.home() / ".config/dusky/settings/windows_in_dusky/prefs.json"
+# Match the physical partitions protected by the libvirt storage hook.
+WINDOWS_PARTITIONS = (
+    "777d7dfe-d32a-4c04-9895-0f06a9ffd7b5",
+    "62cbb409-5eea-45b3-a1b5-955d3e205330",
+    "3d86c56a-4d23-4453-9ba1-6e2cae41a63d",
+    "f43ee4d7-fe86-4c46-bb88-8513e043964f",
+)
+
+
+class RequestError(Exception):
+    pass
+
+
+def run(*args, timeout=8, input_text=None):
+    try:
+        return subprocess.run(args, input=input_text, capture_output=True, text=True,
+                              errors="replace", env=ENV, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise RequestError(f"{args[0]} timed out. Check status before retrying.") from exc
+
+
+def checked(result):
+    if result.returncode:
+        raise RequestError(result.stderr.strip() or result.stdout.strip() or "The command failed.")
+    return result.stdout.strip()
+
+
+def virsh(action, *args, timeout=8):
+    return run("virsh", "-c", "qemu:///system", action, DOMAIN, *args, timeout=timeout)
+
+
+def domain_state():
+    return checked(virsh("domstate"))
+
+
+def driver(device):
+    link = device / "driver"
+    try:
+        return link.readlink().name
+    except FileNotFoundError:
+        return "unbound"
+
+
+def rtx_status():
+    if RTX_UNAVAILABLE.exists():
+        return "Unavailable (PCIe recovery failed)"
+    if RTX_PARKED.exists():
+        if all(driver(device) == "vfio-pci" for device in (PCI, AUDIO)):
+            return f"Disabled for apps and guests ({(PCI / 'power_state').read_text().strip()})"
+        return "RTX driver change incomplete"
+    owner = driver(PCI)
+    if owner == "nvidia":
+        state = (PCI / "power/runtime_status").read_text().strip()
+        power = (PCI / "power_state").read_text().strip()
+        return f"Linux · {state.capitalize()} ({power})"
+    if owner == "vfio-pci":
+        return "Windows" if domain_state() != "shut off" and live_rtx() else "VFIO · Unassigned"
+    return "Switching drivers"
+
+
+def active(unit):
+    return run("systemctl", "--user", "is-active", "--quiet", unit).returncode == 0
+
+
+def operation(name, *, wait=False):
+    flags = () if wait else ("--no-block",)
+    checked(run("systemctl", "--user", "start", *flags,
+                f"windows-in-dusky-operation@{name}.service", timeout=155 if wait else 8))
+
+
+def viewer_unit(kind):
+    return f"{VIEWER}@{kind}.service"
+
+
+def gpu_apps():
+    """Best-effort desktop preview. The privileged hook checks all users."""
+    if driver(PCI) != "nvidia":
+        return {}
+    try:
+        metadata = Path("/proc/driver/nvidia/gpus/0000:01:00.0/information").read_text()
+    except OSError:
+        return {}
+    minor = re.search(r"^Device Minor:\s*(\d+)$", metadata, re.M)
+    if not minor:
+        return {}
+    nodes = [Path(f"/dev/nvidia{minor[1]}"), Path("/dev/nvidiactl"),
+             Path("/dev/nvidia-modeset"), Path("/dev/nvidia-uvm")]
+    nodes.extend(Path("/dev/dri/by-path").glob("pci-0000:01:00.0-*"))
+    nodes = [str(node) for node in nodes if node.is_char_device()]
+    if not nodes:
+        return {}
+    result = run("fuser", *nodes)
+    processes = {}
+    for pid in set(map(int, re.findall(r"\b\d+\b", result.stdout))):
+        try:
+            proc = Path(f"/proc/{pid}")
+            if proc.stat().st_uid != os.getuid():
+                continue
+            name = (proc / "comm").read_text().strip()
+            processes[pid] = APP_NAMES.get(name, name)
+        except (FileNotFoundError, PermissionError, ProcessLookupError):
+            continue
+    return processes
+
+
+def load_prefs():
+    try:
+        data = json.loads(PREFS_FILE.read_text())
+        if isinstance(data, dict):
+            return data
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {}
+
+
+def save_prefs(prefs):
+    PREFS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".prefs.", dir=PREFS_FILE.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(prefs, handle, indent=2)
+            handle.write("\n")
+        os.chmod(tmp_name, 0o644)
+        os.replace(tmp_name, PREFS_FILE)
+    except Exception:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+
+
+def get_viewer_mode():
+    mode = load_prefs().get("viewer_mode", "auto")
+    return mode if mode in ("auto", "spice") else "auto"
+
+
+def set_viewer_mode(mode):
+    prefs = load_prefs()
+    prefs["viewer_mode"] = mode
+    save_prefs(prefs)
+
+
+def windows():
+    output = checked(run("hyprctl", "-j", "clients"))
+    return json.loads(output)
+
+
+def active_workspace_id():
+    try:
+        output = checked(run("hyprctl", "-j", "activeworkspace"))
+        return json.loads(output).get("id")
+    except (RequestError, json.JSONDecodeError, ValueError):
+        return None
+
+
+def focus(window, *, bring_here=False):
+    address = window.get("address", "")
+    if not re.fullmatch(r"0x[\da-fA-F]+", address):
+        return False
+    if bring_here:
+        ws_id = active_workspace_id()
+        win_ws = (window.get("workspace") or {}).get("id")
+        if ws_id is not None and win_ws != ws_id:
+            # Hyprland 0.55+ (Lua config): hyprctl dispatch takes a Lua expression.
+            run("hyprctl", "dispatch",
+                f"hl.dsp.window.move({{ workspace = '{ws_id}', window = 'address:{address}', follow = true }})")
+    result = run("hyprctl", "dispatch", f"hl.dsp.focus({{ window = 'address:{address}' }})")
+    return result.returncode == 0 and result.stdout.strip() == "ok"
+
+
+def viewer_classes(kind):
+    return {
+        "looking-glass": {"looking-glass-client"},
+        "spice": {"virt-viewer", "remote-viewer", "org.virt-manager.virt-viewer"},
+    }[kind]
+
+
+def viewer_windows(kind):
+    classes = viewer_classes(kind)
+    return [
+        window for window in windows()
+        if window.get("class") in classes or window.get("initialClass") in classes
+    ]
+
+
+def focus_viewer(kind, *, bring_here=False):
+    for window in viewer_windows(kind):
+        if focus(window, bring_here=bring_here):
+            return True
+    return False
+
+
+def pid_ancestors(pid):
+    seen = set()
+    current = pid
+    while current > 1 and current not in seen:
+        seen.add(current)
+        try:
+            status = Path(f"/proc/{current}/status").read_text()
+        except OSError:
+            break
+        match = re.search(r"^PPid:\s*(\d+)$", status, re.M)
+        if not match:
+            break
+        current = int(match[1])
+    return seen
+
+
+def show_applications(apps):
+    tree = set()
+    for pid in apps:
+        tree.update(pid_ancestors(pid))
+    for window in windows():
+        if window.get("pid") in tree and focus(window):
+            return True
+    return False
+
+
+_NOTIFY_TITLE = TITLE
+_NOTIFY_ICON = "computer"
+
+
+def notify(message, *, replace=None, urgent=False, title=None, icon=None):
+    heading = title or _NOTIFY_TITLE
+    icon_name = icon or _NOTIFY_ICON
+    try:
+        args = ["notify-send", "-a", heading, "-i", icon_name, "-p",
+                "-u", "critical" if urgent else "normal"]
+        if replace:
+            args += ["-r", str(replace)]
+        result = run(*args, heading, html.escape(message), timeout=3)
+        return result.stdout.strip()
+    except (OSError, RequestError):
+        return None
+
+
+def select(prompt, message, choices, *, markup=False, show_icons=False,
+           width=520, max_lines=12, placeholder="Filter…", message_markup=None,
+           allow_custom=False):
+    lines = max(1, min(len(choices), max_lines))
+    icon_rule = "element-icon { enabled: true; size: 1.3em; }" if show_icons else "element-icon { enabled: false; }"
+    theme_str = (
+        f"window {{ width: {width}px; }} "
+        f'entry {{ placeholder: "{placeholder}"; }} '
+        f"listview {{ lines: {lines}; fixed-height: false; dynamic: true; }} "
+        f"{icon_rule}"
+    )
+    cmd = ["rofi", "-dmenu", "-i"]
+    if not allow_custom:
+        cmd.append("-no-custom")
+    cmd.extend([
+        "-sync", "-format", "i" if not allow_custom else "s",
+        "-p", prompt, "-mesg", message_markup if message_markup is not None else html.escape(message),
+        "-theme-str", theme_str,
+    ])
+    if markup:
+        cmd.append("-markup-rows")
+    result = run(*cmd, input_text="\n".join(choices) + "\n", timeout=None)
+    if result.returncode != 0:
+        return None
+    out = result.stdout.strip()
+    if not allow_custom:
+        if out.isdigit():
+            index = int(out)
+            if index < len(choices):
+                return index
+        return None
+    return out
+
+
+def prompt_input(prompt, message, *, width=520, placeholder="Command and arguments…"):
+    theme_str = (
+        f"window {{ width: {width}px; }} "
+        f"mainbox {{ children: [ inputbar, message ]; }} "
+        f'entry {{ placeholder: "{placeholder}"; }}'
+    )
+    result = run("rofi", "-dmenu", "-sync", "-p", prompt, "-mesg", html.escape(message),
+                 "-theme-str", theme_str, timeout=None)
+    if result.returncode != 0:
+        return None
+    return result.stdout
+
+
+def rofi_row(glyph, title, subtitle="", *, icon=None, meta=""):
+    text = f"{glyph}  <b>{html.escape(title)}</b>" if glyph else f"<b>{html.escape(title)}</b>"
+    if subtitle:
+        text += f"  <span size='small' alpha='65%'>·  {html.escape(subtitle)}</span>"
+    parts = [text]
+    if icon:
+        parts.append(f"icon\x1f{icon}")
+    if meta:
+        parts.append(f"meta\x1f{meta}")
+    return parts[0] if len(parts) == 1 else f"{parts[0]}\0" + "\x1f".join(parts[1:])
+
+
+def rofi_section(title):
+    return f"<span size='x-small' weight='bold' alpha='55%' letter_spacing='1500'>{html.escape(title)}</span>\0nonselectable\x1ftrue"
+
+
+def dismiss_other_rofi():
+    uid = str(os.getuid())
+    run("pkill", "-u", uid, "-x", "rofi", timeout=2)
+    deadline = time.monotonic() + 0.35
+    while time.monotonic() < deadline:
+        if run("pgrep", "-u", uid, "-x", "rofi", timeout=2).returncode != 0:
+            break
+        time.sleep(0.015)
+
+
+def acquire_menu_lock(name):
+    lock_path = RUNTIME / f"{name}.lock"
+    dismiss_other_rofi()
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    deadline = time.monotonic() + 0.5
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                return None
+            time.sleep(0.025)
+
+
+def active_operations():
+    result = run("systemctl", "--user", "list-units", "--plain", "--no-legend", "--no-pager",
+                 "--state=activating,active", "windows-in-dusky-operation@*.service", timeout=5)
+    if result.returncode != 0:
+        return []
+    ops = []
+    for line in result.stdout.splitlines():
+        unit = line.split(None, 1)[0] if line.strip() else ""
+        match = re.fullmatch(r"windows-in-dusky-operation@(.+)\.service", unit)
+        if match:
+            ops.append(match[1])
+    return ops
+
+
+def wait_for_active_operations(pending):
+    deadline = time.monotonic() + 150
+    while time.monotonic() < deadline and set(pending).intersection(probe(active_operations, [])):
+        time.sleep(0.5)
+
+
+def stop_active_operations(exclude=()):
+    for op in active_operations():
+        if op not in exclude:
+            run("systemctl", "--user", "stop", f"windows-in-dusky-operation@{op}.service", timeout=8)
+
+
+def app_names(apps):
+    return ", ".join(sorted(set(apps.values()), key=str.casefold))
+
+
+def terminate_pids(pids, *, force=False):
+    sig = signal.SIGKILL if force else signal.SIGTERM
+    sent = []
+    for pid in pids:
+        try:
+            os.kill(pid, sig)
+            sent.append(pid)
+        except (FileNotFoundError, PermissionError, ProcessLookupError):
+            continue
+    deadline = time.monotonic() + (1.0 if force else 2.2)
+    while sent and time.monotonic() < deadline:
+        if not any(Path(f"/proc/{pid}").exists() for pid in sent):
+            break
+        time.sleep(0.15)
+    return len(sent)
+
+
+def confirm_force_close(apps):
+    rows = [
+        rofi_row("󰌍", "Back", "Keep these apps running"),
+        rofi_row("󰯈", "Force Close Apps", "Unsaved work in these apps may be lost"),
+    ]
+    return guarded_select("Force Close Apps", app_names(apps), rows, markup=True) == 1
+
+
+def clear_gpu(purpose="continue", *, allow_intel_fallback=False):
+    while apps := gpu_apps():
+        has_window = any(window.get("pid") in apps for window in windows())
+        entries = []
+        if has_window:
+            entries.append((rofi_row("󰋒", "Show App Window", "Focus app so you can save & close", meta="focus show window"), "show"))
+        entries.extend([
+            (rofi_row("󰅖", "Close App(s)", "Send SIGTERM and continue", meta="close terminate quit"), "term"),
+            (rofi_row("󰯈", "Force Kill App(s)", "Send SIGKILL to stubborn GPU processes", meta="kill force sigkill"), "kill"),
+        ])
+        if allow_intel_fallback:
+            entries.append((rofi_row("󰍹", "Open Windows on Intel Instead",
+                                     "Keep Linux RTX apps running", meta="intel looking glass spice console"), "open-intel"))
+        entries.extend([
+            (rofi_row("󰑐", "Retry", "Check GPU processes again", meta="retry refresh"), "retry"),
+            (rofi_row("󰌍", "Back", "Cancel and return to menu", meta="back cancel"), "cancel"),
+        ])
+        msg = (
+            f"<b>Active on RTX:</b>  <span alpha='85%'>{html.escape(app_names(apps))}</span>\n"
+            f"<span size='small' alpha='70%'>Close these apps to {html.escape(purpose)}.</span>"
+        )
+        selected = select("󰢮  RTX in Use", "", [row for row, _ in entries],
+                          markup=True, width=520, message_markup=msg)
+        if selected is None or entries[selected][1] == "cancel":
+            return False
+        choice = entries[selected][1]
+        if choice == "open-intel":
+            return "open-intel"
+        if choice == "show":
+            show_applications(apps)
+            return False
+        if choice == "kill" and not confirm_force_close(apps):
+            continue
+        if choice in ("term", "kill"):
+            terminate_pids(apps.keys() & gpu_apps().keys(), force=choice == "kill")
+    return True
+
+
+def rtx_connected_displays():
+    try:
+        card = Path("/dev/dri/by-path/pci-0000:01:00.0-card").resolve(strict=True)
+    except OSError:
+        return []
+    connected = []
+    prefix = f"{card.name}-"
+    for status_file in sorted(Path("/sys/class/drm").glob(f"{prefix}*/status")):
+        try:
+            if status_file.read_text().strip() != "disconnected":
+                connected.append(status_file.parent.name.removeprefix(prefix))
+        except OSError:
+            continue
+    return connected
+
+
+def ensure_rtx_displays_disconnected():
+    while displays := rtx_connected_displays():
+        entries = [
+            (rofi_row("󰑐", "I Disconnected It · Retry", "Check RTX display outputs again", meta="retry check"), "retry"),
+            (rofi_row("󰌍", "Back", "Cancel and keep RTX enabled", meta="back cancel"), "cancel"),
+        ]
+        msg = (
+            f"<b>Connected Display(s):</b>  <span alpha='85%'>{html.escape(', '.join(displays))}</span>\n"
+            "<span size='small' alpha='70%'>Unplug displays wired to the RTX before disabling it.</span>"
+        )
+        selected = select("󰍹  RTX Display Connected", "", [row for row, _ in entries],
+                          markup=True, width=500, message_markup=msg)
+        if selected is None or entries[selected][1] == "cancel":
+            return False
+    return True
+
+
+def mounted_windows_partitions():
+    mounted = {}
+    for partuuid in WINDOWS_PARTITIONS:
+        device = Path("/dev/disk/by-partuuid", partuuid).resolve()
+        result = run("findmnt", "--noheadings", "--raw", "--source", str(device),
+                     "--output", "TARGET")
+        if result.returncode == 1 and not result.stderr:
+            continue
+        mounted[device] = checked(result).splitlines()
+    return mounted
+
+
+def mount_users(targets):
+    if not targets:
+        return {}
+    result = run("fuser", "-m", "-M", *targets, timeout=5)
+    processes = {}
+    for pid in set(map(int, re.findall(r"\b\d+\b", result.stdout))):
+        try:
+            proc = Path(f"/proc/{pid}")
+            if proc.stat().st_uid != os.getuid():
+                continue
+            name = (proc / "comm").read_text().strip()
+            processes[pid] = APP_NAMES.get(name, name)
+        except (FileNotFoundError, PermissionError, ProcessLookupError):
+            continue
+    return processes
+
+
+def clear_storage():
+    error = ""
+    while mounted := mounted_windows_partitions():
+        targets = [target for target_list in mounted.values() for target in target_list]
+        locations = ", ".join(targets)
+        users = mount_users(targets) if error else {}
+        entries = [(rofi_row("󰋒", "Unmount & Continue", "Safely unmount Windows partitions", meta="unmount continue"), "unmount")]
+        if users:
+            if any(window.get("pid") in users for window in windows()):
+                entries.append((rofi_row("󰋒", "Show App Using Drive", "Focus window holding the drive", meta="focus show"), "show"))
+            entries.append((rofi_row("󰅖", "Close App(s) & Retry Unmount", "Send SIGTERM to apps on drive", meta="close kill term"), "term"))
+            entries.append((rofi_row("󰯈", "Force Kill App(s) & Retry Unmount", "Send SIGKILL to stubborn processes", meta="kill force sigkill"), "kill"))
+        entries.extend([
+            (rofi_row("󰆍", "Open Diagnostics", "Inspect drive mounts and processes", meta="doctor logs"), "doctor"),
+            (rofi_row("󰌍", "Back", "Cancel and return to menu", meta="back cancel"), "cancel"),
+        ])
+        msg = f"<b>Mounted at:</b>  <span alpha='85%'>{html.escape(locations)}</span>"
+        if users:
+            msg += f"\n<b>In use by:</b>  <span alpha='85%'>{html.escape(app_names(users))}</span>"
+        if error:
+            msg += f"\n<span size='small' alpha='75%'>{html.escape(error)}</span>"
+        selected = select("󰋊  Windows Drive Mounted", "", [row for row, _ in entries],
+                          markup=True, width=520, message_markup=msg)
+        if selected is None or entries[selected][1] == "cancel":
+            return False
+        choice = entries[selected][1]
+        if choice == "show":
+            show_applications(users)
+            return False
+        if choice == "doctor":
+            subprocess.Popen(["dusky-run", "kitty", "--hold", "-e",
+                              str(Path.home() / ".local/bin/windows-in-dusky"), "doctor"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+            return False
+        if choice == "kill" and not confirm_force_close(users):
+            continue
+        if choice in ("term", "kill"):
+            current_targets = [target for paths in mounted_windows_partitions().values() for target in paths]
+            terminate_pids(users.keys() & mount_users(current_targets).keys(), force=choice == "kill")
+        error = ""
+        for device in mounted:
+            try:
+                checked(run("udisksctl", "unmount", "--block-device", str(device),
+                            "--no-user-interaction", timeout=15))
+            except (OSError, RequestError) as failure:
+                error = str(failure).strip() or "Could not unmount the drive."
+                break
+        if not error and mounted_windows_partitions():
+            error = "The drive still has a Linux mount. Close files and folders on it, then retry."
+    return True
+
+
+def operation_report(name, started, *, failed):
+    result = run("journalctl", "--user", "--boot", "--no-pager", "-o", "cat",
+                 "--since", f"@{started:.6f}",
+                 "-u", f"windows-in-dusky-operation@{name}.service", timeout=5)
+    prefix = "Action failed: " if failed else "Basic Console fallback: "
+    for line in reversed(result.stdout.splitlines()):
+        if line.startswith(prefix):
+            return line.removeprefix(prefix)
+    return ""
+
+
+def pcie_cmpltto_detected():
+    result = run("journalctl", "-k", "--no-pager", "-n", "60", "-o", "cat", timeout=5)
+    if result.returncode != 0:
+        return False
+    text = result.stdout
+    return "0000:00:01.0" in text and "CmpltTO" in text
+
+
+def open_diagnostics_terminal():
+    subprocess.Popen(["dusky-run", "kitty", "--hold", "-e",
+                      str(Path.home() / ".local/bin/windows-in-dusky"), "doctor"],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def probe(check, default=None):
+    try:
+        return check()
+    except (OSError, RequestError, ValueError):
+        return default
+
+
+def confirm_force_off():
+    rows = [
+        rofi_row("󰌍", "Back", "Keep Windows running"),
+        rofi_row("󰯈", "Force Power Off", "Immediately stop Windows and lose unsaved work"),
+    ]
+    return guarded_select("Force Power Off", "Windows will stop immediately.", rows, markup=True) == 1
+
+
+def recovery_choices(name, *, state, attached, apps, mounted, parked, unavailable, pending, fallback, rebind, displays):
+    entries = []
+
+    def add(action, label, description):
+        entries.append((action, rofi_row("󰑐", label, description, meta=f"{action} {label}")))
+
+    if fallback:
+        add("keep-console", "Keep Basic Console", "Continue using the open Windows viewer")
+    elif pending:
+        add("wait", "Wait & Continue", "Let the current Windows operation finish")
+    start = name in ("open", "open-intel") and state == "shut off"
+    needs_rtx = name in ("open", "park-rtx")
+    if start and mounted:
+        add("unmount", "Unmount Windows Drive & Continue", "Release the mounted Windows partitions in Linux")
+    if needs_rtx and apps and (start or name == "park-rtx"):
+        add("apps", "Resolve RTX Apps & Continue", f"Review apps using the GPU · {app_names(apps)}")
+    if name == "park-rtx" and displays:
+        add("displays", "Check RTX Displays & Continue", f"Disconnect the RTX outputs · {', '.join(displays)}")
+    if name == "open" and parked:
+        add("unpark", "Enable RTX & Continue", "Restore the NVIDIA drivers before proceeding")
+    if start and name == "open":
+        add("open-intel", "Open Windows on Intel", "Leave the RTX with Linux")
+    if state == "running":
+        if not fallback and name != "spice":
+            add("spice", "Open Basic Console", "See the Windows boot, login, or desktop screen")
+        if name != "looking-glass":
+            add("looking-glass", "Try Looking Glass" if fallback else "Open Looking Glass", "Connect to the Windows desktop")
+    elif state in ("paused", "pmsuspended") and name != "open":
+        add("open", "Resume Windows & Open Viewer", "Wake the guest so you can see its current state")
+    elif state == "shut off" and name in ("spice", "looking-glass"):
+        add("open", "Start Windows & Open Viewer", "Start the VM and open its configured viewer")
+        add("open-intel", "Start Windows on Intel", "Start the VM without the RTX")
+    if attached and name in ("return-rtx", "open-intel", "park-rtx"):
+        add("shutdown-continue", "Shut Down Windows & Continue", "Release both RTX devices before retrying")
+    if rebind and state == "shut off" and name in ("shutdown", "acpi-shutdown", "force-off", "park-rtx") and not parked and not unavailable:
+        add("rebind", "Restore RTX to Linux", "Rebind the Linux drivers if they have not returned")
+    if state in ("running", "in shutdown", "paused", "pmsuspended") and name in ("shutdown", "acpi-shutdown"):
+        if name != "acpi-shutdown" and state in ("running", "in shutdown"):
+            add("acpi-shutdown", "Send ACPI Power Button", "Ask Windows to shut down through its virtual power button")
+        add("force-off", "Force Power Off…", "Review immediate power-off after saving your work")
+    if state == "running" and name == "use-rtx" and set(attached or ()) != set(GPU_FUNCTIONS):
+        add("switch-rtx", "Restart Windows with RTX…", "Shut down cleanly, then start with both managed RTX devices")
+    if unavailable and name in ("open", "park-rtx", "unpark-rtx", "return-rtx", "use-rtx", "shutdown", "acpi-shutdown"):
+        add("recover", "Recover RTX…", "Review shutdown and reboot for PCIe recovery")
+    if not fallback:
+        add("retry", "Retry", "Run the requested operation again")
+    add("doctor", "Open Diagnostics", "View Windows, GPU, and viewer logs")
+    add("back", "Back", "Return to the launcher")
+    return entries
+
+
+def run_operation_interactive(name, title, *, notify_text=None, notify_title=None, notify_icon=None):
+    if notify_text:
+        notify(notify_text, title=notify_title, icon=notify_icon)
+    while True:
+        started = time.time()
+        failure = None
+        try:
+            operation(name, wait=True)
+        except (RequestError, OSError) as error:
+            failure = str(error)
+        detail = probe(lambda: operation_report(name, started, failed=failure is not None), "") if failure or name in (
+            "open", "open-intel", "use-rtx"
+        ) else ""
+        fallback = not failure and bool(detail)
+        if not failure and not fallback:
+            return True
+
+        state = probe(domain_state, "unknown")
+        attached = state in ("running", "paused", "in shutdown", "pmsuspended") and probe(live_rtx, {})
+        pending = probe(active_operations, [])
+        entries = recovery_choices(
+            name, state=state, attached=attached,
+            apps=probe(gpu_apps, {}) if name in ("open", "park-rtx") else {},
+            mounted=probe(mounted_windows_partitions, {}) if state == "shut off" else {},
+            parked=RTX_PARKED.exists(),
+            unavailable=RTX_UNAVAILABLE.exists() or probe(pcie_cmpltto_detected, False),
+            pending=pending, fallback=fallback,
+            rebind=driver(PCI) != "nvidia" or driver(AUDIO) != "snd_hda_intel",
+            displays=probe(rtx_connected_displays, []) if name == "park-rtx" else [],
+        )
+        message = detail or failure
+        if pending:
+            message += f"\nIn progress: {', '.join(pending)}."
+        while True:
+            selected = guarded_select(title, message, [row for _, row in entries], markup=True, width=560)
+            choice = entries[selected][0] if selected is not None else "back"
+            if choice in ("back", "keep-console"):
+                return fallback
+            if choice == "doctor":
+                open_diagnostics_terminal()
+                return fallback
+            if choice == "recover":
+                return gpu_action("recover", state)
+            if choice == "force-off" and not confirm_force_off():
+                continue
+            break
+
+        if choice == "retry":
+            continue
+        if choice == "wait":
+            wait_for_active_operations(pending)
+            continue
+        if choice == "apps":
+            cleared = clear_gpu("continue", allow_intel_fallback=name == "open")
+            if cleared == "open-intel":
+                return run_operation_interactive("open-intel", "Open Windows on Intel")
+            if not cleared:
+                return False
+            continue
+        if choice == "displays":
+            if not ensure_rtx_displays_disconnected():
+                return False
+            continue
+        if choice in ("unmount", "unpark", "shutdown-continue"):
+            if choice == "unmount":
+                ready = clear_storage()
+            elif choice == "unpark":
+                ready = run_operation_interactive("unpark-rtx", "Enable RTX")
+            else:
+                ready = confirm_windows_gpu_restart("Intel" if name == "open-intel" else None)
+            if not ready:
+                return False
+            continue
+        if choice == "switch-rtx":
+            return gpu_action("give", state)
+        target, label = {
+            "open": ("open", "Open Windows"),
+            "open-intel": ("open-intel", "Open Windows on Intel"),
+            "spice": ("spice", "Open Basic Console"),
+            "looking-glass": ("looking-glass", "Open Looking Glass"),
+            "acpi-shutdown": ("acpi-shutdown", "Send ACPI Power Button"),
+            "force-off": ("force-off", "Force Power Off Windows"),
+            "rebind": ("return-rtx", "Restore RTX to Linux"),
+        }[choice]
+        return run_operation_interactive(target, label)
+
+
+def qga_ready():
+    res = virsh("qemu-agent-command", "--timeout", "1", json.dumps({"execute": "guest-ping"}), timeout=2)
+    return res.returncode == 0
+
+
+def guarded_select(*args, **kwargs):
+    lock_fd = acquire_menu_lock("windows-in-dusky-menu")
+    if lock_fd is None:
+        return None
+    try:
+        return select(*args, **kwargs)
+    finally:
+        os.close(lock_fd)
+
+
+def shutdown_chooser(*, for_rtx_return=False):
+    if probe(qga_ready, False):
+        choices = [
+            (rofi_row("󰐥", "Clean Shut Down Windows",
+                      "Guest Agent connected · saves state cleanly", meta="clean shutdown qga"), "shutdown"),
+            (rofi_row("󰯈", "Force Power Off (virsh destroy)",
+                      "Immediate power off (unsaved Windows work lost)", meta="force destroy off"), "force-off"),
+            (rofi_row("󰍹", "Open Basic Console (SPICE)",
+                      "View Windows screen before shutting down", meta="spice console"), "spice"),
+        ]
+        choices.append((rofi_row("󰌍", "Back", "Keep Windows running", meta="back cancel"), "cancel"))
+        title = "󰌢  Return RTX to Linux" if for_rtx_return else "󰐥  Shut Down Windows"
+        msg = "Windows releases the RTX during shutdown." if for_rtx_return else "Choose how to power off Windows."
+    else:
+        choices = [
+            (rofi_row("󰯈", "Force Power Off (virsh destroy)",
+                      "Immediate stop & return RTX (unsaved work lost)", meta="force destroy off"), "force-off"),
+            (rofi_row("󰍹", "Open Basic Console (SPICE)",
+                      "See Windows screen (boot / recovery / login)", meta="spice console"), "spice"),
+            (rofi_row("󰐥", "Send ACPI Power Button",
+                      "Works at Windows login screen (waits 12s)", meta="acpi shutdown"), "acpi-shutdown"),
+        ]
+        choices.append((rofi_row("󰌍", "Back", "Keep Windows running", meta="back cancel"), "cancel"))
+        title = "󰌢  Return RTX to Linux" if for_rtx_return else "󰐥  Shut Down Windows"
+        msg = "<b>Guest Agent not responding</b> (Windows is likely at boot, recovery, or login)."
+    idx = guarded_select(title, "", [row for row, _ in choices], markup=True, width=540, message_markup=msg)
+    if idx is None or choices[idx][1] == "cancel":
+        return None
+    action = choices[idx][1]
+    return None if action == "force-off" and not confirm_force_off() else action
+
+
+def menu():
+    while windows_menu_once() is False:
+        pass
+
+
+def windows_menu_once():
+    lock_fd = acquire_menu_lock("windows-in-dusky-menu")
+    if lock_fd is None:
+        return
+    choice = None
+    state = "unknown"
+    running_ops = []
+    viewer_mode = get_viewer_mode()
+    try:
+        state = probe(domain_state, "unknown")
+        running_ops = probe(active_operations, [])
+        is_active = state in ("running", "in shutdown")
+        is_alive = state not in ("shut off", "unknown")
+        entries = []
+        if running_ops and is_active:
+            entries.append((rofi_row("󰍹", "Open Basic Console", "View Windows screen immediately", meta="spice console"), "spice"))
+        open_sub = "Open Basic Console (SPICE)" if viewer_mode == "spice" else "Start or focus Windows viewer"
+        entries.append((rofi_row("󰖳", "Open Windows", open_sub, meta="open start viewer"), "open"))
+        if running_ops:
+            op_label = ", ".join(running_ops)
+            entries.append((rofi_row("󰜺", f"Wait for Windows ({op_label})",
+                                     "Refresh when the current task finishes", meta="wait refresh"), "wait-op"))
+        if is_active:
+            attached = live_rtx()
+            if not (RTX_UNAVAILABLE.exists() or RTX_PARKED.exists()) and (
+                    attached or driver(PCI) != "nvidia" or driver(AUDIO) != "snd_hda_intel"):
+                entries.append((rofi_row("󰌢", "Return RTX to Linux", "Release RTX during shutdown", meta="return linux"), "return"))
+            if state == "running" and set(attached) == set(GPU_FUNCTIONS):
+                entries.append((rofi_row("󰍺", "Check Windows RTX Driver", "Verify and enable the guest devices", meta="use rtx enable"), "use-rtx"))
+            if not running_ops:
+                entries.append((rofi_row("󰍹", "Open Basic Console", "SPICE display (works without Looking Glass)", meta="spice console"), "spice"))
+                if state == "running":
+                    entries.append((rofi_row("󰖳", "Open Looking Glass", "Connect to the Windows desktop", meta="looking glass viewer"), "looking-glass"))
+            entries.append((rofi_row("󰐥", "Shut Down Windows", "Clean guest shutdown", meta="shutdown poweroff"), "shutdown"))
+        entries.append((rofi_row("󰍹", "Open Windows on Intel", "Keep the RTX on Linux", meta="open intel"), "open-intel"))
+        if is_alive:
+            entries.append((rofi_row("󰯈", "Force Power Off Windows", "Immediate virsh destroy (unsaved work lost)", meta="force destroy off"), "force-off"))
+        elif not (RTX_UNAVAILABLE.exists() or RTX_PARKED.exists()) and (
+                driver(PCI) != "nvidia" or driver(AUDIO) != "snd_hda_intel"):
+            entries.append((rofi_row("󰌢", "Rebind RTX to Linux", "Restore NVIDIA driver on Linux", meta="return rebind linux"), "rebind"))
+        if viewer_mode == "spice":
+            entries.append((rofi_row("󰍺", "Viewer Mode: Basic Console Only",
+                                     "Click to switch to Auto (try Looking Glass first)", meta="viewer mode spice auto looking glass"), "toggle-viewer"))
+        else:
+            entries.append((rofi_row("󰍺", "Viewer Mode: Auto (Looking Glass → SPICE)",
+                                     "Click to use Basic Console directly (skip wait)", meta="viewer mode spice auto looking glass"), "toggle-viewer"))
+        entries.append((rofi_row("󰆍", "Diagnostics", "Open logs & checks in terminal", meta="doctor logs"), "doctor"))
+        windows_status = {"shut off": "Off", "pmsuspended": "Suspended"}.get(state, state.capitalize())
+        status_bar = (
+            f"<b>Windows</b>  <span alpha='80%'>{html.escape(windows_status)}</span>"
+            f"   <span alpha='40%'>│</span>   "
+            f"<b>RTX</b>  <span alpha='80%'>{html.escape(probe(rtx_status, "Unknown"))}</span>"
+        )
+        if running_ops:
+            status_bar += f"\n<span size='small' alpha='75%'><b>Running:</b> {html.escape(', '.join(running_ops))}</span>"
+        selected = select("󰖳  Windows", "", [row for row, _ in entries],
+                          markup=True, width=540, max_lines=10, message_markup=status_bar)
+        if selected is None:
+            return
+        choice = entries[selected][1]
+    finally:
+        os.close(lock_fd)
+
+    if choice == "toggle-viewer":
+        new_mode = "auto" if viewer_mode == "spice" else "spice"
+        set_viewer_mode(new_mode)
+        label = "Basic Console Only (SPICE)" if new_mode == "spice" else "Auto (Looking Glass → SPICE fallback)"
+        notify(f"Windows viewer mode: {label}")
+        return False
+    if choice == "wait-op":
+        wait_for_active_operations(running_ops)
+        return False
+    if choice == "force-off":
+        if confirm_force_off():
+            return run_operation_interactive("force-off", "Force Power Off Windows")
+        return False
+    elif choice == "open":
+        return run_operation_interactive("open", "Open Windows")
+    elif choice == "shutdown":
+        action = shutdown_chooser(for_rtx_return=False)
+        if action:
+            titles = {
+                "shutdown": "Shut Down Windows",
+                "acpi-shutdown": "ACPI Shut Down Windows",
+                "force-off": "Force Power Off Windows",
+                "spice": "Open Basic Console",
+            }
+            return run_operation_interactive(action, titles[action])
+        return False
+    elif choice == "spice":
+        return run_operation_interactive("spice", "Open Basic Console")
+    elif choice == "looking-glass":
+        return run_operation_interactive("looking-glass", "Open Looking Glass")
+    elif choice == "rebind":
+        return run_operation_interactive("return-rtx", "Rebind RTX to Linux", notify_title=GPU_TITLE, notify_icon="video-display")
+    elif choice == "return":
+        action = shutdown_chooser(for_rtx_return=True)
+        if action:
+            titles = {
+                "shutdown": ("Shut Down Windows", TITLE, "computer"),
+                "acpi-shutdown": ("ACPI Shut Down Windows", TITLE, "computer"),
+                "force-off": ("Force Power Off Windows", TITLE, "computer"),
+                "spice": ("Open Basic Console", TITLE, "computer"),
+            }
+            op_title, n_title, n_icon = titles[action]
+            return run_operation_interactive(action, op_title, notify_title=n_title, notify_icon=n_icon)
+        return False
+    elif choice == "open-intel":
+        return gpu_action("open-intel", state)
+    elif choice == "use-rtx":
+        return run_operation_interactive("use-rtx", "Check Windows RTX Driver", notify_title=GPU_TITLE, notify_icon="video-display")
+    else:
+        open_diagnostics_terminal()
+
+
+def intel_xwayland_socket(render):
+    display = re.fullmatch(r":([0-9]+)(?:\.[0-9]+)?", os.environ.get("DISPLAY", ""))
+    if display is None:
+        return None
+    socket = Path(f"/tmp/.X11-unix/X{display[1]}")
+    if not socket.is_socket():
+        return None
+
+    # DRI3 can pass GPU descriptors over X11. Match the listening socket to
+    # Xwayland and only share it if that server has Intel graphics devices.
+    listeners = set()
+    for line in Path("/proc/net/unix").read_text().splitlines()[1:]:
+        fields = line.split()
+        if len(fields) == 8 and fields[7] == str(socket) and int(fields[3], 16) & 0x10000:
+            listeners.add(f"socket:[{fields[6]}]")
+    if not listeners:
+        return None
+
+    intel_nodes = {str(render), str(INTEL_CARD.resolve())}
+    pids = run("pgrep", "-u", str(os.getuid()), "-x", "Xwayland").stdout.split()
+    for pid in pids:
+        descriptors = set()
+        try:
+            for fd in (Path("/proc") / pid / "fd").iterdir():
+                try:
+                    descriptors.add(str(fd.readlink()))
+                except FileNotFoundError:
+                    continue
+        except (FileNotFoundError, PermissionError):
+            continue
+        graphics = {node for node in descriptors if node.startswith(("/dev/dri/", "/dev/nvidia", "/dev/vfio/"))}
+        if descriptors & listeners and str(render) in graphics and graphics <= intel_nodes:
+            return socket
+    return None
+
+
+def launch_gpu_app(mode, command, *, desktop=False, directory=None):
+    if not command or not shutil.which(command[0]):
+        raise RequestError("Enter the name of an installed executable and any arguments.")
+    launcher = []
+    if mode == "rtx":
+        if RTX_UNAVAILABLE.exists() or RTX_PARKED.exists() or not PCI.exists():
+            if desktop:
+                raise RequestError("The RTX is disabled or unavailable.")
+            mode = "intel"
+            notify("RTX is unavailable. Starting the app on Intel.", title=GPU_TITLE, icon="video-display")
+        elif driver(PCI) != "nvidia":
+            raise RequestError("Return the RTX to Linux before running this app on it.")
+        else:
+            # PRIME can only select NVIDIA EGL if GLVND is allowed to load it.
+            launcher = ["env", "-u", "__EGL_VENDOR_LIBRARY_FILENAMES", "-u", "__EGL_VENDOR_LIBRARY_DIRS",
+                        "prime-run"]
+    if mode == "intel":
+        render = INTEL_RENDER.resolve(strict=True)
+        if not render.is_char_device() or not INTEL_ICD.is_file() or not MESA_EGL.is_file():
+            raise RequestError("The Intel render device or graphics driver manifest is missing.")
+        launcher = [
+            "bwrap", "--bind", "/", "/", "--dev", "/dev", "--dir", "/dev/dri",
+            "--dev-bind", str(render), str(render), "--proc", "/proc", "--unshare-pid",
+            "--unshare-ipc", "--tmpfs", "/dev/shm", "--tmpfs", "/tmp/.X11-unix",
+        ]
+        x11_socket = intel_xwayland_socket(render)
+        if x11_socket:
+            launcher.extend(("--ro-bind", str(x11_socket), str(x11_socket)))
+        else:
+            launcher.extend(("--unsetenv", "DISPLAY"))
+        for name in ("DRI_PRIME", "MESA_VK_DEVICE_SELECT", "MESA_LOADER_DRIVER_OVERRIDE",
+                     "__NV_PRIME_RENDER_OFFLOAD", "__NV_PRIME_RENDER_OFFLOAD_PROVIDER",
+                     "__VK_LAYER_NV_optimus", "__GLX_VENDOR_LIBRARY_NAME",
+                     "__EGL_VENDOR_LIBRARY_DIRS", "VK_ICD_FILENAMES",
+                     "VK_LOADER_DRIVERS_SELECT", "VK_LOADER_DRIVERS_DISABLE"):
+            launcher.extend(("--unsetenv", name))
+        launcher.extend(("--setenv", "VK_DRIVER_FILES", str(INTEL_ICD),
+                         "--setenv", "__EGL_VENDOR_LIBRARY_FILENAMES", str(MESA_EGL),
+                         "--", "dbus-run-session", "--", sys.executable,
+                         str(Path(__file__).resolve()), "app-session"))
+    if desktop:
+        launcher.insert(0, "dusky-run")
+    if not launcher:
+        raise RequestError("Choose Intel or RTX.")
+    if desktop:
+        with tempfile.TemporaryFile() as stderr:
+            proc = subprocess.Popen([*launcher, *command], cwd=directory, stdin=subprocess.DEVNULL, stderr=stderr)
+            try:
+                status = proc.wait(timeout=0.7)
+            except subprocess.TimeoutExpired:
+                return
+            if status:
+                stderr.seek(0)
+                lines = stderr.read(4096).decode(errors="replace").strip().splitlines()
+                raise RequestError(lines[-1] if lines else f"The app exited with status {status}.")
+        return
+    os.execvp(launcher[0], [*launcher, *command])
+
+
+def app_session(command):
+    import ctypes
+
+    # Adopt orphaned app children so a launcher can hand off and exit without
+    # bringing down their private D-Bus session and PID namespace.
+    pr_set_child_subreaper = 36
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(pr_set_child_subreaper, 1, 0, 0, 0) != 0:
+        errno = ctypes.get_errno()
+        raise OSError(errno, os.strerror(errno))
+    initial_pid = os.posix_spawnp(command[0], command, os.environ)
+    exit_code = 0
+    while True:
+        try:
+            pid, status = os.wait()
+        except ChildProcessError:
+            return exit_code
+        if pid == initial_pid:
+            result = os.waitstatus_to_exitcode(status)
+            exit_code = result if result >= 0 else 128 - result
+
+
+def desktop_app_dirs():
+    dirs = [
+        Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "applications",
+        Path("/usr/local/share/applications"),
+        Path("/usr/share/applications"),
+        Path("/var/lib/flatpak/exports/share/applications"),
+        Path.home() / ".local/share/flatpak/exports/share/applications",
+    ]
+    for raw in os.environ.get("XDG_DATA_DIRS", "").split(":"):
+        if raw:
+            candidate = Path(raw) / "applications"
+            if candidate not in dirs:
+                dirs.append(candidate)
+    return [d for d in dirs if d.is_dir()]
+
+
+def parse_desktop_exec(exec_line, app_name, desktop_path):
+    try:
+        tokens = shlex.split(exec_line)
+    except ValueError:
+        return None
+    env_vars = []
+    while tokens and "=" in tokens[0] and not tokens[0].startswith(("/", "./")):
+        key, _, _ = tokens[0].partition("=")
+        if key.isidentifier():
+            env_vars.append(tokens.pop(0))
+        else:
+            break
+    if not tokens:
+        return None
+    command = []
+    for arg in tokens:
+        if arg == "%c":
+            command.append(app_name)
+        elif arg == "%k":
+            command.append(str(desktop_path))
+        elif arg not in ("%f", "%F", "%u", "%U", "%i", "%d", "%D", "%n", "%N", "%v", "%m"):
+            command.append(arg.replace("%%", "%"))
+    if not command or not shutil.which(command[0]):
+        return None
+    if env_vars:
+        command = ["env", *env_vars, *command]
+    return command
+
+
+def discover_gpu_apps():
+    seen_ids = set()
+    seen_names = set()
+    discovered = []
+
+    for app_dir in desktop_app_dirs():
+        for desktop_path in sorted(app_dir.glob("*.desktop")):
+            if desktop_path.name in seen_ids:
+                continue
+            seen_ids.add(desktop_path.name)
+            try:
+                content = desktop_path.read_text(errors="replace")
+            except OSError:
+                continue
+            fields = {}
+            in_entry = False
+            for raw_line in content.splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("[") and line.endswith("]"):
+                    if in_entry:
+                        break
+                    in_entry = line == "[Desktop Entry]"
+                    continue
+                if in_entry and "=" in line:
+                    k, _, v = line.partition("=")
+                    fields.setdefault(k.strip(), v.strip())
+
+            if fields.get("Type") != "Application":
+                continue
+            if fields.get("Hidden", "").lower() == "true" or fields.get("NoDisplay", "").lower() == "true":
+                continue
+            name = fields.get("Name", "").replace("\n", " ").strip()
+            exec_line = fields.get("Exec", "")
+            try_exec = fields.get("TryExec", "")
+            if not name or not exec_line:
+                continue
+            if try_exec and not shutil.which(try_exec):
+                continue
+            command = parse_desktop_exec(exec_line, name, desktop_path)
+            if not command:
+                continue
+            if fields.get("Terminal", "").lower() == "true":
+                command = ["kitty", "-e", *command]
+            exe_name = Path(command[0]).name
+            icon_name = fields.get("Icon") or "application-x-executable"
+            keywords = " ".join(filter(None, (
+                fields.get("GenericName", ""),
+                fields.get("Keywords", "").replace(";", " "),
+                exe_name,
+            )))
+            workdir = fields.get("Path") or None
+            seen_names.add(exe_name.casefold())
+            discovered.append((name, exe_name, icon_name, keywords, command, workdir))
+
+    local_bin = Path.home() / ".local/bin"
+    if local_bin.is_dir():
+        for entry in sorted(local_bin.iterdir()):
+            if entry.name.startswith(".") or entry.name.casefold() in seen_names:
+                continue
+            if entry.is_file() and os.access(entry, os.X_OK):
+                discovered.append((
+                    entry.name,
+                    entry.name,
+                    "application-x-executable",
+                    f"local bin {entry.name}",
+                    [str(entry)],
+                    None,
+                ))
+
+    discovered.sort(key=lambda item: item[0].casefold())
+    return discovered
+
+
+def pick_gpu_app(mode):
+    choices = [(
+        "Enter a command…",
+        rofi_row("", "Enter a command…", "Type any executable or CLI args",
+                 icon="utilities-terminal", meta="command custom terminal exec"),
+        None,
+        None,
+    )]
+    for name, exe_name, icon_name, keywords, command, workdir in discover_gpu_apps():
+        row = rofi_row("", name, exe_name, icon=icon_name, meta=keywords)
+        choices.append((name, row, command, workdir))
+
+    if mode == "intel":
+        prompt = "󰍹  Run on Intel"
+        message = "Start a fresh process on Intel iGPU. Close any existing instance first."
+    else:
+        prompt = "󰢮  Run on RTX"
+        message = "Choose any app or type a command to run on NVIDIA RTX."
+
+    selected = select(prompt, message, [row for _, row, _, _ in choices],
+                      markup=True, show_icons=True, width=540, max_lines=11,
+                      placeholder="Search any app or type command…", allow_custom=True)
+    if not selected:
+        return
+    # Match selected Pango row, stripped display text, or plain title; otherwise treat input as custom command.
+    def row_matches(name, row):
+        raw = row.split("\0", 1)[0]
+        stripped = html.unescape(re.sub(r"<[^>]+>", "", raw))
+        return selected in (raw, stripped, name)
+
+    matched = next(((cmd, wd) for name, row, cmd, wd in choices if row_matches(name, row)), None)
+    command, directory = matched if matched is not None else (None, None)
+    while command is None:
+        if matched is not None:
+            selected = prompt_input(prompt, message, width=540)
+        if not selected:
+            return False
+        try:
+            command = shlex.split(selected)
+        except ValueError:
+            message = "Check the command for an unclosed quote or trailing escape."
+            matched = (None, None)
+    return launch_gpu_app_interactive(mode, command, directory)
+
+
+def launch_gpu_app_interactive(mode, command, directory):
+    while True:
+        try:
+            launch_gpu_app(mode, command, desktop=True, directory=directory)
+            return True
+        except (RequestError, OSError, ValueError) as error:
+            detail = str(error)
+        state = probe(domain_state, "unknown")
+        rows = []
+
+        def add(action, label, description):
+            rows.append((action, rofi_row("󰑐", label, description)))
+
+        if mode == "rtx" and command and shutil.which(command[0]):
+            if RTX_PARKED.exists():
+                add("enable", "Enable RTX & Launch", "Restore NVIDIA drivers, then run the selected app")
+            elif state in ("running", "in shutdown", "paused", "pmsuspended") and probe(live_rtx, {}):
+                add("return", "Shut Down Windows & Launch", "Release the RTX and run the selected app")
+            elif PCI.exists() and driver(PCI) != "nvidia" and not RTX_UNAVAILABLE.exists():
+                add("rebind", "Restore RTX & Launch", "Rebind the Linux drivers and run the selected app")
+            add("intel", "Launch This App on Intel", "Run the same command and arguments on the integrated GPU")
+            if RTX_UNAVAILABLE.exists():
+                add("recover", "Recover RTX…", "Review a reboot to recover the RTX for a later launch")
+        add("edit", "Edit Command & Retry", "Change the executable or its arguments")
+        add("retry", "Retry Launch", "Run the same command again")
+        add("doctor", "Open Diagnostics", "Inspect the GPU drivers and recent logs")
+        add("back", "Back", "Return to Dusky GPU")
+        index = guarded_select("App Launch Failed", detail, [row for _, row in rows], markup=True, width=550)
+        choice = rows[index][0] if index is not None else "back"
+        if choice == "intel":
+            mode = "intel"
+        elif choice == "enable" and not gpu_action("enable", state):
+            return False
+        elif choice == "return" and not confirm_windows_gpu_restart(None):
+            return False
+        elif choice == "rebind" and not run_operation_interactive("return-rtx", "Restore RTX to Linux"):
+            return False
+        elif choice == "recover":
+            return gpu_action("recover", state)
+        elif choice == "edit":
+            message = "Enter a command and arguments."
+            while entered := prompt_input("Edit Command", message, placeholder=shlex.join(command)):
+                try:
+                    command = shlex.split(entered)
+                    break
+                except ValueError:
+                    message = "Check the command for an unclosed quote or trailing escape."
+            else:
+                return False
+        elif choice == "doctor":
+            open_diagnostics_terminal()
+            return False
+        elif choice == "back":
+            return False
+
+
+def gpu_menu():
+    while True:
+        state = probe(domain_state, "unknown")
+        rtx_state = probe(rtx_status, "Unknown")
+        parked = RTX_PARKED.exists()
+        unavailable = RTX_UNAVAILABLE.exists() or not PCI.exists()
+        with_windows = rtx_state == "Windows"
+
+        if unavailable:
+            rtx_hint = "Unavailable · Intel launch available"
+        elif parked:
+            rtx_hint = "Disabled · enable or launch on Intel"
+        elif with_windows:
+            rtx_hint = "In use by Windows · return first"
+        else:
+            rtx_hint = "NVIDIA PRIME offload"
+
+        entries = [
+            (rofi_section("APPS"), None, None),
+            (rofi_row("󰢮", "Run App on RTX", rtx_hint, meta="rtx nvidia prime launch game"),
+             "Run app on RTX", "rtx"),
+            (rofi_row("󰍹", "Run App on Intel", "Isolated iGPU sandbox", meta="intel igpu mesa bwrap"),
+             "Run app without RTX", "intel"),
+            (rofi_section("WINDOWS VM"), None, None),
+        ]
+
+        if not unavailable and not parked:
+            if with_windows:
+                entries.append((
+                    rofi_row("󰌢", "Return RTX to Linux", "Release RTX during shutdown",
+                             meta="linux shutdown return"),
+                    "Return RTX to Linux", "return",
+                ))
+            else:
+                entries.append((
+                    rofi_row("󰍺", "Give RTX to Windows", "VFIO passthrough",
+                             meta="windows vm passthrough attach give"),
+                    "Give RTX to Windows", "give",
+                ))
+
+        entries.append((
+            rofi_row("󰖳", "Open Windows (Intel)", "Keep the RTX available to Linux",
+                     meta="looking glass spice console vm intel"),
+            "Open Windows without RTX", "open-intel",
+        ))
+
+        entries.extend([
+            (rofi_section("SYSTEM"), None, None),
+            (rofi_row("󰋼", "GPU Status", "Power, driver & active apps",
+                      meta="status power d3cold apps"),
+             "GPU status", "status"),
+        ])
+
+        if parked:
+            entries.append((
+                rofi_row("󰐥", "Enable RTX for Linux", "Restore NVIDIA driver",
+                         meta="enable unpark nvidia rtx on"),
+                "Enable RTX for Linux", "enable",
+            ))
+        elif not unavailable:
+            entries.append((
+                rofi_row("󰐥", "Disable RTX", "Park on VFIO for this boot",
+                         meta="disable park vfio off"),
+                "Disable RTX for apps and guests", "disable",
+            ))
+
+        if unavailable and (RTX_UNAVAILABLE.exists() or probe(pcie_cmpltto_detected, False)):
+            entries.append((
+                rofi_row("󰑐", "Recover RTX…", "PCIe recovery failed · reboot",
+                         meta="recover reset reboot"),
+                "Recover RTX…", "recover",
+            ))
+
+        status_bar = (
+            f"<b>RTX</b>  <span alpha='80%'>{html.escape(rtx_state)}</span>"
+            f"   <span alpha='40%'>│</span>   "
+            f"<b>Windows</b>  <span alpha='80%'>{html.escape(state)}</span>"
+        )
+        lock_fd = acquire_menu_lock("dusky-gpu")
+        if lock_fd is None:
+            return
+        try:
+            index = select(f"󰢮  {GPU_TITLE}", "", [row for row, _, _ in entries],
+                           markup=True, width=500, max_lines=14, message_markup=status_bar)
+        finally:
+            os.close(lock_fd)
+        if index is None:
+            return
+        _, _, action = entries[index]
+        if action is None:
+            continue
+        if action in ("intel", "rtx"):
+            if pick_gpu_app(action):
+                return
+            continue
+        if gpu_action(action, state):
+            return
+
+
+def gpu_action(action, state):
+    back = [rofi_row("󰌍", "Back", "Return to Dusky GPU", meta="back return")]
+    if action == "status":
+        apps = app_names(gpu_apps()) or "No visible Linux RTX apps"
+        displays = ", ".join(rtx_connected_displays()) or "None"
+        status_msg = (
+            f"<b>RTX</b>  <span alpha='85%'>{html.escape(rtx_status())}</span>\n"
+            f"<b>Windows</b>  <span alpha='85%'>{html.escape(state)}</span>\n"
+            f"<b>RTX Displays</b>  <span alpha='80%'>{html.escape(displays)}</span>\n"
+            f"<b>Active Apps</b>  <span alpha='80%'>{html.escape(apps)}</span>"
+        )
+        select("󰋼  GPU Status", "", back, markup=True, width=480, message_markup=status_msg)
+        return False
+    if action == "disable":
+        if RTX_UNAVAILABLE.exists() or not PCI.exists():
+            return gpu_action("recover", state)
+        confirm = [
+            rofi_row("󰌍", "Back", "Keep RTX enabled", meta="back cancel"),
+            rofi_row("󰐥", "Disable RTX", "Park both functions on VFIO", meta="confirm disable park"),
+        ]
+        if select("󰐥  Disable RTX",
+                  "Finish GPU work and disconnect RTX-wired displays. Shut down Windows first if it holds the RTX.",
+                  confirm, markup=True) != 1:
+            return False
+        if not clear_gpu("disable the RTX") or not ensure_rtx_displays_disconnected():
+            return False
+        return run_operation_interactive("park-rtx", "Disable RTX", notify_title=GPU_TITLE, notify_icon="video-display")
+    if action == "enable":
+        return run_operation_interactive("unpark-rtx", "Enable RTX", notify_title=GPU_TITLE, notify_icon="video-display")
+    if action == "recover":
+        if not RTX_UNAVAILABLE.exists() and not pcie_cmpltto_detected():
+            select("󰑐  Recover RTX", f"No failed PCIe recovery recorded for this boot. RTX: {rtx_status()}.",
+                   back, markup=True)
+            return False
+        confirm = [
+            rofi_row("󰌍", "Back", "Cancel reboot", meta="back cancel"),
+            rofi_row("󰑐", "Shut Down Windows & Reboot", "Recover RTX on next boot", meta="confirm reboot"),
+        ]
+        if select("󰑐  Recover RTX",
+                  "Save your Linux and Windows work. This will shut down Windows, then reboot Linux. "
+                  "If Windows cannot shut down cleanly, the reboot is cancelled.",
+                  confirm, markup=True) != 1:
+            return False
+        return run_operation_interactive("recover-rtx", "Recover RTX", notify_title=GPU_TITLE, notify_icon="video-display")
+
+    attached = probe(live_rtx, {}) if state not in ("shut off", "unknown") else {}
+    if action == "open-intel":
+        if attached:
+            if not confirm_windows_gpu_restart("Intel"):
+                return False
+        return run_operation_interactive("open-intel", "Open Windows (Intel)")
+    if RTX_UNAVAILABLE.exists() or not PCI.exists():
+        choices = [
+            (rofi_row("󰖳", "Open Windows (Intel)", "Open Windows without RTX", meta="open intel looking glass"), "open-intel"),
+            (rofi_row("󰆍", "Open Diagnostics", "Inspect why Linux cannot hand off the RTX", meta="doctor"), "doctor"),
+            (rofi_row("󰌍", "Back", "Return to Dusky GPU", meta="back cancel"), "back"),
+        ]
+        if RTX_UNAVAILABLE.exists() or probe(pcie_cmpltto_detected, False):
+            choices.insert(0, (rofi_row("󰑐", "Recover RTX (Reboot)…", "Review a reboot for PCIe recovery"), "recover"))
+        idx = select("󰀪  RTX Unavailable", "Linux cannot hand off the RTX in its current state.",
+                     [row for row, _ in choices], markup=True)
+        if idx is None or choices[idx][1] == "back":
+            return False
+        if choices[idx][1] == "doctor":
+            open_diagnostics_terminal()
+            return True
+        return gpu_action(choices[idx][1], state)
+    if RTX_PARKED.exists():
+        choices = [
+            (rofi_row("󰐥", "Enable RTX & Continue", "Restore NVIDIA driver, then continue", meta="enable unpark continue"), "enable"),
+            (rofi_row("󰖳", "Open Windows (Intel)", "Open Windows without RTX", meta="open intel looking glass"), "open-intel"),
+            (rofi_row("󰌍", "Back", "Return to Dusky GPU", meta="back cancel"), "back"),
+        ]
+        idx = select("󰐥  RTX Currently Disabled", "Enable the RTX for Linux before handing it to Windows.",
+                     [row for row, _ in choices], markup=True)
+        if idx is None or choices[idx][1] == "back":
+            return False
+        if choices[idx][1] == "open-intel":
+            return gpu_action("open-intel", state)
+        if not run_operation_interactive("unpark-rtx", "Enable RTX", notify_title=GPU_TITLE, notify_icon="video-display"):
+            return False
+        state = domain_state()
+        attached = live_rtx() if state != "shut off" else {}
+    if action == "return":
+        needs_rebind = driver(PCI) != "nvidia" or driver(AUDIO) != "snd_hda_intel"
+        if not attached and not needs_rebind:
+            select("󰌢  Return RTX to Linux", f"Windows has no live RTX assignment. RTX: {rtx_status()}.",
+                   back, markup=True)
+            return False
+        if not attached and needs_rebind:
+            return run_operation_interactive("return-rtx", "Rebind RTX to Linux", notify_title=GPU_TITLE, notify_icon="video-display")
+        next_op = shutdown_chooser(for_rtx_return=True)
+        if not next_op:
+            return False
+        titles = {
+            "shutdown": ("Shut Down Windows", TITLE, "computer"),
+            "acpi-shutdown": ("ACPI Shut Down Windows", TITLE, "computer"),
+            "force-off": ("Force Power Off Windows", TITLE, "computer"),
+            "spice": ("Open Basic Console", TITLE, "computer"),
+        }
+        op_title, n_title, n_icon = titles[next_op]
+        return run_operation_interactive(next_op, op_title, notify_title=n_title, notify_icon=n_icon)
+    if len(attached) == len(GPU_FUNCTIONS):
+        return run_operation_interactive("open", "Open Windows with RTX")
+    gpu_clear = clear_gpu("give Windows the RTX", allow_intel_fallback=True)
+    if gpu_clear == "open-intel":
+        return gpu_action("open-intel", state)
+    if not gpu_clear:
+        return False
+    if state != "shut off" and not confirm_windows_gpu_restart("RTX"):
+        return False
+    if not clear_storage():
+        return False
+    return run_operation_interactive("open", "Open Windows with RTX")
+
+
+def confirm_windows_gpu_restart(gpu):
+    label = "Shut Down and Reopen Windows" if gpu else "Shut Down Windows & Continue"
+    description = f"Start a new session with {gpu}" if gpu else "Release the RTX before continuing"
+    choices = [
+        rofi_row("󰌍", "Back", "Keep Windows running", meta="back cancel"),
+        rofi_row("󰐥", label, description, meta="shutdown restart"),
+    ]
+    choice = guarded_select("Switch Windows GPU" if gpu else "Release the RTX", "Save your Windows work before continuing.", choices, markup=True)
+    if choice != 1:
+        return False
+    if not run_operation_interactive("shutdown", "Shut Down Windows"):
+        return False
+    return domain_state() == "shut off" and checked(virsh("domstate", "--reason")) == "shut off (shutdown)"
+
+
+def unit_invocation(unit):
+    return checked(run("systemctl", "--user", "show", "-p", "InvocationID", "--value", unit))
+
+
+def stop_viewer_unit(kind, *, wait_timeout=4.0):
+    unit = viewer_unit(kind)
+    if not active(unit):
+        return
+    run("systemctl", "--user", "stop", unit, timeout=8)
+    deadline = time.monotonic() + wait_timeout
+    while active(unit) and time.monotonic() < deadline:
+        time.sleep(0.1)
+
+
+def start_viewer(kind):
+    if focus_viewer(kind, bring_here=True):
+        return ""
+    alternate = "spice" if kind == "looking-glass" else "looking-glass"
+    stop_viewer_unit(alternate)
+    unit = viewer_unit(kind)
+    # If a previous viewer service is active without a Hyprland window, restart it cleanly.
+    if active(unit):
+        stop_viewer_unit(unit)
+    checked(run("systemctl", "--user", "start", unit))
+    invocation = unit_invocation(unit)
+    if kind == "spice":
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if focus_viewer("spice", bring_here=True):
+                return invocation
+            if not active(unit):
+                journal = run("journalctl", "--user", "--no-pager", "-n", "10", "-o", "cat",
+                              f"_SYSTEMD_INVOCATION_ID={invocation}", timeout=5)
+                err = journal.stdout.strip().splitlines()[-1] if journal.stdout.strip() else "Basic Console (SPICE) exited unexpectedly."
+                raise RequestError(err)
+            time.sleep(0.2)
+        raise RequestError("Basic Console did not open a window.")
+    return invocation
+
+
+def live_rtx():
+    root = ET.fromstring(checked(virsh("dumpxml")))
+    attached = {}
+    for device in root.findall("./devices/hostdev[@type='pci']"):
+        address = device.find("source/address")
+        if address is None:
+            continue
+        slot = tuple(int(address.get(field, "0"), 0) for field in ("domain", "bus", "slot"))
+        function = int(address.get("function", "0"), 0)
+        if slot == (0, 1, 0) and function in GPU_FUNCTIONS:
+            attached[function] = device
+    return attached
+
+
+def run_power_hook(action, phase):
+    result = run("sudo", "-n", POWER_HOOK, VM, action, phase, "-", timeout=25)
+    if result.returncode:
+        print(result.stderr, file=sys.stderr, flush=True)
+        if "RTX A3000 is busy" in result.stderr:
+            apps = gpu_apps()
+            who = f" by {app_names(apps)}" if apps else ""
+            raise RequestError(f"RTX in use{who}. Close the Linux apps and retry.")
+        raise RequestError("The RTX handoff check failed. Open Diagnostics for details.")
+    checked(result)
+
+
+def rtx_node(action, function, *args):
+    return run("virsh", "-c", "qemu:///system", action, f"pci_0000_01_00_{function}", *args, timeout=25)
+
+
+def enable_guest_rtx(function):
+    device_id = {0: "24B9", 1: "228B"}[function]
+    ps_cmd = rf"""
+$ErrorActionPreference = 'Stop'
+$pattern = 'PCI\VEN_10DE&DEV_{device_id}*'
+for ($i = 0; $i -lt 20; $i++) {{
+    $gpu = @(Get-PnpDevice -PresentOnly | Where-Object InstanceId -Like $pattern)
+    if ($gpu.Count -eq 1) {{ break }}
+    if ($gpu.Count -gt 1) {{ exit 2 }}
+    Start-Sleep -Milliseconds 500
+}}
+if ($gpu.Count -ne 1) {{ exit 3 }}
+$id = $gpu[0].InstanceId
+$problem = 'DEVPKEY_Device_ProblemCode'
+if ((Get-PnpDeviceProperty -InstanceId $id -KeyName $problem).Data -ne 0) {{
+    Enable-PnpDevice -InstanceId $id -Confirm:$false
+}}
+for ($i = 0; $i -lt 20; $i++) {{
+    if ((Get-PnpDeviceProperty -InstanceId $id -KeyName $problem).Data -eq 0) {{ exit 0 }}
+    Start-Sleep -Milliseconds 500
+}}
+exit 4
+"""
+
+    def agent(command, arguments):
+        payload = json.dumps({"execute": command, "arguments": arguments})
+        return json.loads(checked(virsh("qemu-agent-command", "--timeout", "4", payload, timeout=6)))["return"]
+
+    try:
+        result = agent("guest-exec", {
+            "path": r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            "arg": ["-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+        })
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            status = agent("guest-exec-status", {"pid": result["pid"]})
+            if status["exited"]:
+                if status.get("exitcode") == 0:
+                    return
+                break
+            time.sleep(.5)
+    except (RequestError, ValueError, KeyError) as error:
+        print(error, file=sys.stderr, flush=True)
+    device = "graphics adapter" if function == 0 else "HDMI audio device"
+    raise RequestError(f"Windows could not enable the RTX {device}. Open Basic Console or shut Windows down.")
+
+
+def return_rtx():
+    if RTX_PARKED.exists():
+        raise RequestError("Choose Enable RTX for Linux in Dusky GPU.")
+    if RTX_UNAVAILABLE.exists():
+        raise RequestError("The RTX is unavailable after PCIe recovery failed.")
+    if any(option.startswith("vfio-pci.ids=") for option in Path("/proc/cmdline").read_text().split()):
+        raise RequestError("The RTX is reserved by Linux boot settings.")
+    if domain_state() != "shut off" and live_rtx():
+        raise RequestError("Shut down Windows to return the RTX to Linux.")
+    receipt = notify("Rebinding the RTX to Linux…", title=GPU_TITLE, icon="video-display")
+    rebind_rtx_to_host()
+    if driver(PCI) != "nvidia" or driver(AUDIO) != "snd_hda_intel":
+        raise RequestError("Could not restore Linux NVIDIA drivers. Open Diagnostics.")
+    notify("RTX is available to Linux.", replace=receipt, title=GPU_TITLE, icon="video-display")
+
+
+def unpark_rtx():
+    if not RTX_PARKED.exists():
+        raise RequestError("The RTX is not disabled in Dusky GPU.")
+    receipt = notify("Enabling RTX for Linux…", title=GPU_TITLE, icon="video-display")
+    for function, device in enumerate((PCI, AUDIO)):
+        if driver(device) == "vfio-pci":
+            checked(rtx_node("nodedev-reattach", function))
+    run_power_hook("park", "end")
+    if driver(PCI) != "nvidia" or driver(AUDIO) != "snd_hda_intel":
+        raise RequestError("The RTX functions did not both return to their Linux drivers.")
+    notify("RTX is available to Linux.", replace=receipt, title=GPU_TITLE, icon="video-display")
+
+
+def park_rtx():
+    if RTX_UNAVAILABLE.exists() or RTX_PARKED.exists():
+        raise RequestError("Check the RTX status in Dusky GPU before changing its driver.")
+    if domain_state() != "shut off" and live_rtx():
+        raise RequestError("Shut down Windows before disabling the RTX.")
+    if driver(PCI) != "nvidia" or driver(AUDIO) != "snd_hda_intel":
+        raise RequestError("Both RTX functions must be available to Linux before disabling them.")
+    card = Path("/dev/dri/by-path/pci-0000:01:00.0-card").resolve(strict=True)
+    if any(output.read_text().strip() != "disconnected"
+           for output in Path("/sys/class/drm").glob(f"{card.name}-*/status")):
+        raise RequestError("Disconnect displays wired to the RTX before disabling it.")
+
+    receipt = notify("Disabling RTX…", title=GPU_TITLE, icon="video-display")
+    run_power_hook("park", "begin")
+    if not RTX_PARKED.exists():
+        raise RequestError("The installed Dusky RTX hook did not mark the GPU disabled.")
+    try:
+        for function in (1, 0):
+            checked(rtx_node("nodedev-detach", function, "--driver", "vfio"))
+        if any(driver(device) != "vfio-pci" for device in (PCI, AUDIO)):
+            raise RequestError("Both RTX functions did not bind to VFIO.")
+    except RequestError as error:
+        try:
+            unpark_rtx()
+        except RequestError as recovery:
+            print(recovery, file=sys.stderr, flush=True)
+            raise RequestError("The RTX driver change is incomplete. Check GPU status before retrying.") from error
+        raise
+    notify("RTX disabled for Linux apps and Windows. Linux apps will use Intel.",
+           replace=receipt, title=GPU_TITLE, icon="video-display")
+
+
+def use_rtx():
+    if RTX_PARKED.exists():
+        raise RequestError("Enable the RTX in Dusky GPU before giving it to Windows.")
+    if RTX_UNAVAILABLE.exists():
+        raise RequestError("The RTX is unavailable after PCIe recovery failed.")
+    if domain_state() != "running":
+        raise RequestError("Start Windows before switching its GPU.")
+    if set(live_rtx()) != set(GPU_FUNCTIONS):
+        raise RequestError("Shut down Windows and open it with the RTX.")
+    for function in GPU_FUNCTIONS:
+        enable_guest_rtx(function)
+    notify("RTX is ready in Windows.", title=GPU_TITLE, icon="video-display")
+    open_windows(switch_viewer=True)
+
+
+def start_without_rtx():
+    source = checked(virsh("dumpxml", "--inactive"))
+    domain = ET.fromstring(source)
+    devices = domain.find("devices")
+    if devices is None:
+        raise RequestError("Could not find devices in the inactive Windows configuration.")
+    for hostdev in devices.findall("./hostdev[@type='pci']"):
+        address = hostdev.find("source/address")
+        if address is not None and all(int(address.get(key, "0"), 0) == value for key, value in
+                                       (("domain", 0), ("bus", 1), ("slot", 0))):
+            devices.remove(hostdev)
+    # This use of create supplies live XML for the existing inactive domain.
+    # The persistent XML and its normal managed PCI devices remain intact.
+    return run("virsh", "-c", "qemu:///system", "create", "--validate", "/dev/stdin",
+               input_text=ET.tostring(domain, encoding="unicode"), timeout=35)
+
+
+def start_windows(*, intel_only=False):
+    state = domain_state()
+    action = {"shut off": "start", "paused": "resume", "pmsuspended": "dompmwakeup"}.get(state)
+    if action:
+        without_rtx = state == "shut off" and (
+            intel_only or RTX_UNAVAILABLE.exists() or RTX_PARKED.exists() or not PCI.exists()
+        )
+        if state == "shut off" and not without_rtx:
+            apps = gpu_apps()
+            if apps:
+                raise RequestError(f"RTX in use by {app_names(apps)}. Close the apps and retry.")
+            if driver(PCI) not in HOST_GPUS:
+                raise RequestError("The RTX has no expected Linux or VFIO driver. Open Diagnostics.")
+        result = start_without_rtx() if without_rtx else virsh(action, timeout=35)
+        if result.returncode:
+            print(result.stderr, file=sys.stderr, flush=True)
+            if "RTX A3000 is busy" in result.stderr:
+                apps = gpu_apps()
+                who = f" by {app_names(apps)}" if apps else ""
+                raise RequestError(f"RTX in use{who}. Close the Linux apps and retry.")
+            if "Windows partition is mounted" in result.stderr:
+                raise RequestError("Linux has the Windows drive mounted.")
+            raise RequestError("Windows could not start. Open Diagnostics for the libvirt error.")
+    elif state != "running":
+        raise RequestError(f"Windows is {state}. Check Diagnostics before retrying.")
+
+
+def wait_for_frames(invocation, *, timeout_s=20):
+    unit = viewer_unit("looking-glass")
+    if not invocation:
+        return False
+    command = ("journalctl", "--user", "--quiet", "--no-pager", "--follow", "--lines=all",
+               "--output=cat", "--grep=Format: FRAME_TYPE_", f"_SYSTEMD_INVOCATION_ID={invocation}")
+    deadline = time.monotonic() + timeout_s
+    with subprocess.Popen(command, stdout=subprocess.PIPE, env=ENV) as journal:
+        try:
+            with selectors.DefaultSelector() as ready:
+                ready.register(journal.stdout, selectors.EVENT_READ)
+                while (remaining := deadline - time.monotonic()) > 0:
+                    if ready.select(min(remaining, 2)):
+                        return bool(os.read(journal.stdout.fileno(), 4096))
+                    if not active(unit):
+                        return False
+        finally:
+            journal.terminate()
+            journal.wait(timeout=2)
+    return False
+
+
+def open_windows(*, intel_only=False, switch_viewer=False):
+    started = time.monotonic()
+    was_running = domain_state() == "running"
+    if not was_running:
+        receipt = notify("Starting Windows…")
+    else:
+        receipt = None
+    if intel_only and domain_state() != "shut off" and live_rtx():
+        raise RequestError("Shut down Windows before opening it without the RTX.")
+    start_windows(intel_only=intel_only)
+    domain_ready = time.monotonic()
+    print(f"Windows domain ready in {domain_ready - started:.3f}s.", flush=True)
+    if get_viewer_mode() == "spice":
+        start_viewer("spice")
+        if receipt:
+            notify("Windows Basic Console is ready.", replace=receipt)
+        return
+    if was_running and not switch_viewer and viewer_windows("spice") and not viewer_windows("looking-glass"):
+        focus_viewer("spice", bring_here=True)
+        return
+    try:
+        invocation = start_viewer("looking-glass")
+    except (OSError, RequestError) as error:
+        if domain_state() != "running":
+            raise
+        stop_viewer_unit("looking-glass")
+        start_viewer("spice")
+        print(f"Looking Glass startup failed: {error}", flush=True)
+        print("Basic Console fallback: Looking Glass could not start. Basic Console is open.", flush=True)
+        notify("Opened Basic Console (SPICE).", replace=receipt)
+        return
+    if invocation:
+        viewer_started = time.monotonic()
+        receipt = notify("Waiting for Looking Glass…", replace=receipt)
+        lg_timeout = 12 if was_running else 35
+        if not wait_for_frames(invocation, timeout_s=lg_timeout):
+            stop_viewer_unit("looking-glass")
+            state = checked(virsh("domstate", "--reason"))
+            if not state.startswith("running"):
+                raise RequestError(f"Windows stopped before Looking Glass was ready. Libvirt state: {state}.")
+            start_viewer("spice")
+            print("Basic Console fallback: Looking Glass did not receive a frame. Basic Console is open.", flush=True)
+            notify("Looking Glass unavailable — opened Basic Console (SPICE).", replace=receipt)
+            return
+        frame_ready = time.monotonic()
+        print(f"Looking Glass ready in {frame_ready - viewer_started:.3f}s after viewer start "
+              f"({frame_ready - started:.3f}s total).", flush=True)
+        focus_viewer("looking-glass", bring_here=True)
+        notify("Windows is ready.", replace=receipt)
+
+
+def rebind_rtx_to_host():
+    for function, device in enumerate((PCI, AUDIO)):
+        if driver(device) == "vfio-pci":
+            checked(rtx_node("nodedev-reattach", function))
+    run_power_hook("desktop-return", "end")
+
+
+def wait_for_shutdown_and_rtx(receipt, live_handoff, *, timeout_s=35, forced=False):
+    deadline = time.monotonic() + timeout_s
+    shutoff_seen_at = None
+    rebind_attempted = False
+    while time.monotonic() < deadline:
+        returned = driver(PCI) == "nvidia" and driver(AUDIO) == "snd_hda_intel"
+        vm_state = domain_state()
+        if vm_state == "shut off":
+            if returned or not live_handoff:
+                state = checked(virsh("domstate", "--reason"))
+                unexpected = state != "shut off (shutdown)" and not (
+                    forced and state == "shut off (destroyed)"
+                )
+                if unexpected:
+                    message = "Windows stopped unexpectedly."
+                elif state == "shut off (destroyed)":
+                    message = "Windows was forced off."
+                else:
+                    message = "Windows shut down."
+                if live_handoff and returned:
+                    message += " RTX returned to Linux."
+                print(f"{message} Libvirt state: {state}", flush=True)
+                notify(message, replace=receipt, urgent=unexpected)
+                if unexpected:
+                    raise RequestError(f"Windows stopped unexpectedly ({state}). Open Diagnostics.")
+                return
+            if shutoff_seen_at is None:
+                shutoff_seen_at = time.monotonic()
+            elif not rebind_attempted and time.monotonic() - shutoff_seen_at >= 3.0:
+                rebind_attempted = True
+                try:
+                    rebind_rtx_to_host()
+                except RequestError as err:
+                    print(err, file=sys.stderr, flush=True)
+        time.sleep(1.5)
+    if domain_state() == "shut off":
+        if pcie_cmpltto_detected():
+            raise RequestError("Windows powered off, but PCIe CmpltTO blocked NVIDIA driver return. Reboot to recover.")
+        raise RequestError("Windows powered off, but the RTX has not returned to Linux drivers yet. Open Diagnostics.")
+    raise RequestError(f"Windows did not power off within {timeout_s}s. Open Basic Console to check or use Force Power Off.")
+
+
+def shutdown_windows():
+    if domain_state() == "shut off":
+        notify("Windows is already shut down.")
+        return
+    live_handoff = bool(live_rtx()) and not any(
+        option.startswith("vfio-pci.ids=") for option in Path("/proc/cmdline").read_text().split()
+    )
+    payload = {"execute": "guest-exec", "arguments": {
+        "path": r"C:\Windows\System32\shutdown.exe", "arg": ["/s", "/t", "0"]}}
+    result = virsh("qemu-agent-command", "--timeout", "10", json.dumps(payload), timeout=14)
+    if result.returncode:
+        print(result.stderr, file=sys.stderr, flush=True)
+        raise RequestError("The Windows guest agent did not accept shutdown. Try ACPI shutdown or Basic Console.")
+    receipt = notify("Shutting down Windows…")
+    stop_viewer_unit("looking-glass")
+    stop_viewer_unit("spice")
+    wait_for_shutdown_and_rtx(receipt, live_handoff, timeout_s=35)
+
+
+def acpi_shutdown_windows():
+    if domain_state() == "shut off":
+        notify("Windows is already shut down.")
+        return
+    live_handoff = bool(live_rtx()) and not any(
+        option.startswith("vfio-pci.ids=") for option in Path("/proc/cmdline").read_text().split()
+    )
+    checked(virsh("shutdown", timeout=15))
+    receipt = notify("Sent ACPI power button to Windows…")
+    stop_viewer_unit("looking-glass")
+    stop_viewer_unit("spice")
+    wait_for_shutdown_and_rtx(receipt, live_handoff, timeout_s=12)
+
+
+def force_off_windows():
+    if domain_state() == "shut off":
+        notify("Windows is already shut down.")
+        return
+    live_handoff = bool(live_rtx()) and not any(
+        option.startswith("vfio-pci.ids=") for option in Path("/proc/cmdline").read_text().split()
+    )
+    checked(virsh("destroy", timeout=20))
+    receipt = notify("Forcing Windows power off…")
+    stop_viewer_unit("looking-glass")
+    stop_viewer_unit("spice")
+    wait_for_shutdown_and_rtx(receipt, live_handoff, timeout_s=15, forced=True)
+
+
+def recover_rtx():
+    if not RTX_UNAVAILABLE.exists() and not pcie_cmpltto_detected():
+        raise RequestError("No failed PCIe recovery is recorded for this boot.")
+    if domain_state() != "shut off":
+        shutdown_windows()
+    if domain_state() != "shut off":
+        raise RequestError("Windows is still running. Recovery cancelled.")
+    checked(run("sudo", "-n", "systemctl", "--check-inhibitors=yes", "reboot"))
+
+
+def switch_windows_viewer(action):
+    if domain_state() != "running":
+        raise RequestError("Start Windows before opening its viewer.")
+    restore_console = action == "looking-glass" and bool(viewer_windows("spice"))
+    try:
+        invocation = start_viewer(action)
+        if action == "looking-glass" and invocation and not wait_for_frames(invocation, timeout_s=20):
+            raise RequestError("Looking Glass did not receive a frame from Windows.")
+        if not focus_viewer(action, bring_here=True):
+            raise RequestError("The viewer did not open a window.")
+    except (RequestError, OSError):
+        if restore_console:
+            probe(lambda: start_viewer("spice"))
+        raise
+
+
+def perform(action):
+    if action == "force-off":
+        stop_active_operations(exclude=("force-off",))
+    with (RUNTIME / "windows-in-dusky.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RequestError("Another Windows operation is already in progress.") from exc
+        if action in ("open", "open-intel"):
+            open_windows(intel_only=action == "open-intel")
+        elif action == "shutdown":
+            shutdown_windows()
+        elif action == "acpi-shutdown":
+            acpi_shutdown_windows()
+        elif action == "force-off":
+            force_off_windows()
+        elif action == "return-rtx":
+            return_rtx()
+        elif action == "use-rtx":
+            use_rtx()
+        elif action == "recover-rtx":
+            recover_rtx()
+        elif action == "park-rtx":
+            park_rtx()
+        elif action == "unpark-rtx":
+            unpark_rtx()
+        elif action in ("spice", "looking-glass"):
+            switch_windows_viewer(action)
+
+
+def doctor():
+    print(f"{TITLE}\nWindows: {domain_state()}\nRTX: {driver(PCI)}\nRTX audio: {driver(AUDIO)}", flush=True)
+    if apps := gpu_apps():
+        print(f"RTX apps: {app_names(apps)}", flush=True)
+    for args in [
+        ("journalctl", "--user", "--no-pager", "-n", "24", "-o", "cat", "-u", "windows-in-dusky-*.service"),
+        ("journalctl", "--no-pager", "-n", "8", "-o", "cat", "-t", HOST_LOG),
+        (str(UPSTREAM), "doctor", "--vm", VM),
+    ]:
+        result = run(*args, timeout=20)
+        print(result.stdout, result.stderr, sep="", end="", flush=True)
+
+
+def set_notify_context(action, target=None):
+    global _NOTIFY_TITLE, _NOTIFY_ICON
+    gpu_ops = {"gpu", "run-gpu", "return-rtx", "use-rtx", "recover-rtx", "park-rtx", "unpark-rtx"}
+    if action in gpu_ops or (action == "perform" and target in gpu_ops):
+        _NOTIFY_TITLE = GPU_TITLE
+        _NOTIFY_ICON = "video-display"
+    else:
+        _NOTIFY_TITLE = TITLE
+        _NOTIFY_ICON = "computer"
+
+
+def main():
+    global _NOTIFY_TITLE, _NOTIFY_ICON
+    if sys.argv[1:2] == ["app-session"] and len(sys.argv) > 2:
+        sys.exit(app_session(sys.argv[2:]))
+    if sys.argv[1:2] == ["run-gpu"]:
+        set_notify_context("run-gpu")
+        parser = argparse.ArgumentParser(prog=f"{Path(sys.argv[0]).name} run-gpu")
+        parser.add_argument("mode", choices=("intel", "rtx"))
+        parser.add_argument("command", nargs=argparse.REMAINDER)
+        args = parser.parse_args(sys.argv[2:])
+        command = args.command[1:] if args.command[:1] == ["--"] else args.command
+        launch_gpu_app(args.mode, command)
+        return
+    operations = ("open", "open-intel", "shutdown", "acpi-shutdown", "force-off",
+                  "spice", "looking-glass", "return-rtx", "use-rtx", "recover-rtx", "park-rtx", "unpark-rtx")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", nargs="?", default="menu",
+                        choices=(*operations, "menu", "gpu", "status", "doctor", "perform", "viewer"))
+    parser.add_argument("target", nargs="?")
+    parser.add_argument("--wait", action="store_true", help="Wait for a requested action to complete")
+    parser.add_argument("--interactive", action="store_true", help="Offer desktop recovery choices for an operation")
+    args = parser.parse_args()
+    set_notify_context(args.action, args.target)
+    if args.action in operations:
+        if args.interactive:
+            if args.action == "force-off" and not confirm_force_off():
+                return
+            if not run_operation_interactive(args.action, args.action.replace("-", " ").capitalize()):
+                menu()
+        else:
+            operation(args.action, wait=args.wait)
+    elif args.action == "menu":
+        menu()
+    elif args.action == "gpu":
+        gpu_menu()
+    elif args.action == "status":
+        print(f"Windows: {domain_state()}\nRTX: {driver(PCI)}\nRTX audio: {driver(AUDIO)}")
+        print(f"RTX state: {rtx_status()}")
+        if apps := gpu_apps():
+            print(f"RTX apps: {app_names(apps)}")
+    elif args.action == "doctor":
+        doctor()
+    elif args.action == "perform" and args.target in operations:
+        perform(args.target)
+    elif args.action == "viewer" and args.target == "looking-glass":
+        os.execv(UPSTREAM, [str(UPSTREAM), "view", "--vm", VM])
+    elif args.action == "viewer" and args.target == "spice":
+        os.execlp("virt-viewer", "virt-viewer", "--connect", "qemu:///system", DOMAIN)
+    else:
+        parser.error("Invalid target")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (RequestError, OSError, ValueError) as error:
+        if sys.argv[1:2] == ["perform"]:
+            print("Action failed: " + (str(error).strip().splitlines() or [type(error).__name__])[0], file=sys.stderr, flush=True)
+        else:
+            print(error, file=sys.stderr)
+        if os.environ.get("WAYLAND_DISPLAY") and sys.argv[1:2] != ["perform"]:
+            notify(str(error).splitlines()[0], urgent=True)
+        sys.exit(1)

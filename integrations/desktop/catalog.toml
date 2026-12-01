@@ -1,0 +1,319 @@
+[apps.firefox]
+title = "Firefox"
+category = "Internet"
+description = "Browse the web with Mozilla Firefox"
+keywords = "browser privacy web internet"
+
+[apps.chromium]
+title = "Chromium"
+category = "Internet"
+description = "Browse the web with the open-source Chromium browser"
+keywords = "browser chrome web internet"
+
+[apps.thunderbird]
+title = "Thunderbird"
+category = "Internet"
+description = "Manage email, calendars, and contacts"
+keywords = "mail email client inbox"
+
+[apps.qbittorrent]
+title = "qBittorrent"
+category = "Internet"
+description = "Download and manage torrents"
+keywords = "torrent bittorrent downloader"
+
+[apps.syncthing]
+title = "Syncthing"
+category = "Internet"
+description = "Keep folders synchronized across devices"
+keywords = "sync files file sharing backup transfer"
+
+[apps.libreoffice-fresh]
+title = "LibreOffice"
+category = "Office & reading"
+description = "Write documents, build spreadsheets, and create presentations"
+keywords = "office word processor excel powerpoint writer calc impress"
+
+[apps.okular]
+title = "Okular"
+category = "Office & reading"
+description = "Read and annotate PDFs and other documents"
+keywords = "pdf reader viewer markup"
+
+[apps.xournalpp]
+title = "Xournal++"
+category = "Office & reading"
+description = "Handwrite notes and mark up PDFs"
+keywords = "handwriting notebook notes annotation pdf"
+
+[apps.calibre]
+title = "Calibre"
+category = "Office & reading"
+description = "Organize, read, and convert ebooks"
+keywords = "ebook epub books kindle"
+
+[apps.gnome-calculator]
+title = "GNOME Calculator"
+category = "Office & reading"
+description = "Do everyday and scientific calculations"
+keywords = "calculator math arithmetic"
+
+[apps.qalculate-gtk]
+title = "Qalculate!"
+category = "Office & reading"
+description = "Calculate with units and currency conversions"
+keywords = "calculator math scientific unit converter"
+
+[apps.gimp]
+title = "GIMP"
+category = "Graphics & photos"
+description = "Edit photos and retouch images"
+keywords = "photo editor image editor photoshop raster"
+
+[apps.krita]
+title = "Krita"
+category = "Graphics & photos"
+description = "Paint and illustrate digitally"
+keywords = "drawing painting illustration brush art"
+
+[apps.inkscape]
+title = "Inkscape"
+category = "Graphics & photos"
+description = "Draw vector graphics and edit SVG files"
+keywords = "vector svg logos illustration"
+
+[apps.blender]
+title = "Blender"
+category = "Graphics & photos"
+description = "Model, animate, and render in 3D"
+keywords = "3d modelling modeling animation rendering"
+
+[apps.darktable]
+title = "darktable"
+category = "Graphics & photos"
+description = "Develop RAW photos and organize photo shoots"
+keywords = "raw photo editor lightroom photography"
+
+[apps.vlc]
+title = "VLC"
+category = "Video & audio"
+description = "Play video, audio, and network streams"
+keywords = "video player media player movie dvd"
+
+[apps.mpv]
+title = "mpv"
+category = "Video & audio"
+description = "Play local video and audio with a minimal player"
+keywords = "video player media player subtitles"
+
+[apps.obs-studio]
+title = "OBS Studio"
+category = "Video & audio"
+description = "Record your screen and livestream"
+keywords = "screen recorder screen recording streaming twitch capture"
+
+[apps.gpu-screen-recorder]
+title = "GPU Screen Recorder"
+category = "Video & audio"
+description = "Record your screen with hardware encoding"
+keywords = "screen recorder screen recording replay capture"
+
+[apps.kdenlive]
+title = "Kdenlive"
+category = "Video & audio"
+description = "Edit video on a multitrack timeline"
+keywords = "video editor video editing montage premiere"
+
+[apps.shotcut]
+title = "Shotcut"
+category = "Video & audio"
+description = "Cut, filter, and export video"
+keywords = "video editor video editing montage"
+
+[apps.handbrake]
+title = "HandBrake"
+category = "Video & audio"
+description = "Convert and compress video files"
+keywords = "video converter transcoder compression encode"
+
+[apps.audacity]
+title = "Audacity"
+category = "Video & audio"
+description = "Record, trim, and clean up audio"
+keywords = "audio editor audio editing microphone podcast"
+
+[apps.ardour]
+title = "Ardour"
+category = "Video & audio"
+description = "Record and mix multitrack music projects"
+keywords = "music production daw audio editor"
+
+[apps.discord]
+title = "Discord"
+category = "Chat & music"
+description = "Join voice channels and chat with communities"
+keywords = "chat voice messaging"
+
+[apps.signal-desktop]
+title = "Signal"
+category = "Chat & music"
+description = "Send encrypted messages and calls"
+keywords = "chat messaging messenger"
+
+[apps.telegram-desktop]
+title = "Telegram"
+category = "Chat & music"
+description = "Chat and share files with Telegram contacts"
+keywords = "chat messaging messenger"
+
+[apps.spotify-launcher]
+title = "Spotify"
+category = "Chat & music"
+description = "Install and launch the Spotify desktop client"
+keywords = "music player streaming songs"
+
+[apps.code]
+title = "Code OSS"
+aliases = ["VS Code", "VSCode", "Visual Studio Code", "VS Code OSS"]
+category = "Development"
+description = "Arch’s open-source build of Visual Studio Code."
+keywords = "visual studio code vscode ide text editor programming"
+
+[apps.kate]
+title = "Kate"
+category = "Development"
+description = "Edit text and code with a graphical editor"
+keywords = "text editor code editor notepad programming"
+
+[apps.geany]
+title = "Geany"
+category = "Development"
+description = "Write code in a lightweight editor and IDE"
+keywords = "text editor code editor programming"
+
+[apps.meld]
+title = "Meld"
+category = "Development"
+description = "Compare files and folders and resolve changes"
+keywords = "diff merge compare git"
+
+[apps.steam]
+title = "Steam"
+category = "Games"
+description = "Install and play PC games using Steam and Proton"
+keywords = "gaming game launcher proton steam"
+
+[apps.lutris]
+title = "Lutris"
+category = "Games"
+description = "Organize and run games from several sources"
+keywords = "gaming game launcher wine"
+
+[apps.mangohud]
+title = "MangoHud"
+category = "Games"
+description = "Show frame rate and hardware stats in games"
+keywords = "fps overlay gaming performance"
+
+[apps.filelight]
+title = "Filelight"
+category = "Utilities"
+description = "See which folders use the most disk space"
+keywords = "disk usage disk analyzer storage space"
+
+[apps.baobab]
+title = "Disk Usage Analyzer"
+category = "Utilities"
+description = "Find large files and folders"
+keywords = "disk usage disk analyzer storage space"
+
+[apps.ark]
+title = "Ark"
+category = "Utilities"
+description = "Open and create ZIP and other archives"
+keywords = "archive manager zip extractor compress unzip"
+
+[apps.keepassxc]
+title = "KeePassXC"
+category = "Utilities"
+description = "Manage passwords in a local encrypted vault"
+keywords = "password manager credentials"
+
+[apps.bitwarden]
+title = "Bitwarden"
+category = "Utilities"
+description = "Manage passwords with the Bitwarden desktop client"
+keywords = "password manager credentials"
+
+[apps.virt-manager]
+title = "Virtual Machine Manager"
+category = "Utilities"
+description = "Manage libvirt virtual machines"
+keywords = "virtualization virtual machine kvm qemu"
+
+[apps.remmina]
+title = "Remmina"
+category = "Utilities"
+description = "Connect to other desktops with RDP or VNC"
+keywords = "remote desktop rdp vnc ssh"
+
+[apps.visual-studio-code-bin]
+title = "Visual Studio Code"
+source = "aur"
+category = "Development"
+description = "Microsoft’s Visual Studio Code binary, packaged by the AUR community."
+aliases = ["VS Code", "VSCode", "Microsoft VS Code", "Visual Studio Code"]
+keywords = "vscode ide text editor programming"
+
+[apps.google-chrome]
+title = "Google Chrome"
+source = "aur"
+category = "Internet"
+description = "Google’s stable Chrome browser, packaged by the AUR community."
+aliases = ["Chrome", "Google Chrome"]
+keywords = "web browser internet"
+
+[apps.brave-bin]
+title = "Brave"
+source = "aur"
+category = "Internet"
+description = "The Brave browser binary, packaged by the AUR community."
+aliases = ["Brave Browser"]
+keywords = "web browser privacy internet"
+
+[apps.obsidian]
+title = "Obsidian"
+category = "Office & reading"
+description = "Write and link notes in a local Markdown vault."
+keywords = "notes notebook markdown personal knowledge base"
+
+[apps.vscodium-bin]
+title = "VSCodium"
+source = "aur"
+category = "Development"
+description = "Community-built binaries of the open-source VS Code editor."
+aliases = ["VS Codium"]
+keywords = "vscodium editor vscode programming"
+
+[apps.slack-desktop]
+title = "Slack"
+source = "aur"
+category = "Chat & music"
+description = "Slack’s desktop client for workspaces and team messaging."
+aliases = ["Slack Desktop"]
+keywords = "chat team messaging work"
+
+[apps.postman-bin]
+title = "Postman"
+source = "aur"
+category = "Development"
+description = "Postman’s desktop client for testing and documenting APIs."
+keywords = "api http rest client testing"
+
+[apps.zoom]
+title = "Zoom"
+source = "aur"
+category = "Chat & music"
+description = "Zoom’s desktop client for meetings and video calls."
+aliases = ["Zoom Workplace"]
+keywords = "meetings video conferencing calls"

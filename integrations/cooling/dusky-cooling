@@ -1,0 +1,499 @@
+#!/usr/bin/python3
+"""Dusky Cooling: Instant Rofi quick menu for Dell Precision 7770 cooling, thermal profiles, and CPU boost."""
+
+import argparse
+import fcntl
+import html
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+TITLE = "Dusky Cooling"
+RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp"))
+ENV = {**os.environ, "LC_ALL": "C"}
+
+PP_PATH = Path("/sys/firmware/acpi/platform_profile")
+PP_CHOICES = Path("/sys/firmware/acpi/platform_profile_choices")
+TURBO_PATH = Path("/sys/devices/system/cpu/intel_pstate/no_turbo")
+CPUFREQ = Path("/sys/devices/system/cpu/cpufreq")
+TLP_DROPIN = Path("/etc/tlp.d/92-dusky-dell-cool-thermal.conf")
+TLP_TOGGLE = Path.home() / "user_scripts/battery/tlp/tlp_mode_toggle.sh"
+RTX_PCI = Path("/sys/bus/pci/devices/0000:01:00.0")
+
+PP_META = {
+    "cool": ("Cool", "Raises fan speed for a cooler system surface"),
+    "balanced": ("Balanced (Optimized)", "Balances performance, noise, and temperature"),
+    "quiet": ("Quiet", "Reduces processor and fan speeds to lower noise"),
+    "performance": ("Ultra Performance", "Raises processor and fan speeds for performance"),
+}
+
+
+def run(*args, timeout=6, input_text=None):
+    return subprocess.run(
+        args, input=input_text, capture_output=True, text=True,
+        errors="replace", env=ENV, timeout=timeout,
+    )
+
+
+def find_hwmon(name):
+    for h in Path("/sys/class/hwmon").glob("hwmon*"):
+        n = h / "name"
+        try:
+            if n.is_file() and n.read_text().strip() == name:
+                return h
+        except OSError:
+            continue
+    return None
+
+
+def read_text(path, default=""):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return default
+
+
+def sensor(hwmon, name, *, temperature=False):
+    if hwmon:
+        try:
+            value = int(read_text(hwmon / name))
+            return f"{value / 1000:.1f}°C" if temperature else str(value)
+        except ValueError:
+            pass
+    return "Unavailable"
+
+
+def epp_policies():
+    return sorted(CPUFREQ.glob("policy*/energy_performance_preference"))
+
+
+def epp_choices(policies):
+    if not policies:
+        return []
+    first, *rest = [
+        read_text(policy.with_name("energy_performance_available_preferences")).split()
+        for policy in policies
+    ]
+    return [value for value in first if all(value in choices for choices in rest)]
+
+
+class CoolingAuthorizationRequired(RuntimeError):
+    pass
+
+
+def cooling_write(*args, authenticate=False):
+    if authenticate:
+        env = {**ENV, "SUDO_ASKPASS": str(Path(__file__).resolve()), "DUSKY_COOLING_ASKPASS": "1"}
+        result = subprocess.run(
+            ("sudo", "-A", "-p", "Authorize Dusky Cooling", *args), capture_output=True,
+            text=True, errors="replace", env=env, timeout=180,
+        )
+    else:
+        result = run("sudo", "-n", *args)
+    if result.returncode:
+        error = result.stderr.strip() or "The cooling control could not be applied."
+        if not authenticate and "sudo: a password is required" in error:
+            raise CoolingAuthorizationRequired("Linux authorization is required to change this setting.")
+        raise RuntimeError(error)
+
+
+def cooling_askpass():
+    result = run("rofi", "-no-config", "-dmenu", "-password", "-format", "s", "-p", "Authorize Dusky Cooling",
+                 "-mesg", "Enter your Linux password to apply the selected setting.", input_text="", timeout=None)
+    if result.returncode or not result.stdout:
+        return 1
+    sys.stdout.write(result.stdout)
+    return 0
+
+
+def notify(message, *, urgent=False):
+    if not os.environ.get("WAYLAND_DISPLAY"):
+        return
+    try:
+        run("notify-send", "-a", TITLE, "-i", "sensors-temperature-symbolic",
+            "-u", "critical" if urgent else "normal", TITLE, html.escape(message), timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def dismiss_other_rofi():
+    uid = str(os.getuid())
+    run("pkill", "-u", uid, "-x", "rofi", timeout=2)
+    deadline = time.monotonic() + 0.35
+    while time.monotonic() < deadline:
+        if run("pgrep", "-u", uid, "-x", "rofi", timeout=2).returncode != 0:
+            break
+        time.sleep(0.015)
+
+
+def acquire_menu_lock():
+    lock_path = RUNTIME / "dusky-cooling.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    dismiss_other_rofi()
+    return fd
+
+
+def rofi_row(glyph, title, subtitle="", *, meta=""):
+    text = f"{glyph}  <b>{html.escape(title)}</b>" if glyph else f"<b>{html.escape(title)}</b>"
+    if subtitle:
+        text += f"  <span size='small' alpha='65%'>·  {html.escape(subtitle)}</span>"
+    return f"{text}\0meta\x1f{meta}" if meta else text
+
+
+def rofi_section(title):
+    return f"<span size='x-small' weight='bold' alpha='55%' letter_spacing='1500'>{html.escape(title)}</span>\0nonselectable\x1ftrue"
+
+
+def select(prompt, message_markup, choices, *, width=540, max_lines=14, placeholder="Filter…"):
+    lines = max(1, min(len(choices), max_lines))
+    theme_str = (
+        f"window {{ width: {width}px; }} "
+        f'entry {{ placeholder: "{placeholder}"; }} '
+        f"listview {{ lines: {lines}; fixed-height: false; dynamic: true; }} "
+        "element-icon { enabled: false; }"
+    )
+    cmd = [
+        "rofi", "-dmenu", "-i", "-no-custom", "-sync", "-format", "i",
+        "-markup-rows", "-p", prompt, "-mesg", message_markup, "-theme-str", theme_str,
+    ]
+    res = run(*cmd, input_text="\n".join(choices) + "\n", timeout=None)
+    if res.returncode == 0 and res.stdout.strip().isdigit():
+        idx = int(res.stdout.strip())
+        if idx < len(choices):
+            return idx
+    return None
+
+
+def telemetry():
+    coretemp = find_hwmon("coretemp")
+    dell_smm = find_hwmon("dell_smm")
+    pp = read_text(PP_PATH, "unknown")
+    turbo = {"0": "Enabled", "1": "Disabled"}.get(read_text(TURBO_PATH), "Unavailable")
+    epp_values = {read_text(policy, "unknown") for policy in epp_policies()}
+    epp = next(iter(epp_values)) if len(epp_values) == 1 else "mixed" if epp_values else "unavailable"
+
+    rtx_state = "N/A"
+    if RTX_PCI.exists():
+        try:
+            drv = (RTX_PCI / "driver").readlink().name
+        except FileNotFoundError:
+            drv = "unbound"
+        if drv == "nvidia":
+            pm = read_text(RTX_PCI / "power/runtime_status", "unknown")
+            pwr = read_text(RTX_PCI / "power_state", "?")
+            if pm == "active" and shutil.which("nvidia-smi"):
+                try:
+                    smi = run("nvidia-smi", "-i", RTX_PCI.name, "--query-gpu=temperature.gpu",
+                              "--format=csv,noheader,nounits", timeout=2)
+                    gpu_c = smi.stdout.strip()
+                    rtx_state = f"{gpu_c}°C (Active)" if smi.returncode == 0 and gpu_c.isdigit() else f"{pm} ({pwr})"
+                except (OSError, subprocess.TimeoutExpired):
+                    rtx_state = f"{pm} ({pwr})"
+            else:
+                rtx_state = f"{pm.capitalize()} ({pwr})"
+        else:
+            rtx_state = drv
+
+    tlp_state = "unknown"
+    if TLP_TOGGLE.is_file():
+        try:
+            tlp_res = run(str(TLP_TOGGLE), "status", timeout=4)
+            if tlp_res.returncode == 0 and tlp_res.stdout.strip():
+                tlp_state = tlp_res.stdout.strip().splitlines()[0]
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    return {
+        "cpu_c": sensor(coretemp, "temp1_input", temperature=True),
+        "ec_c": sensor(dell_smm, "temp3_input", temperature=True),
+        **{name: sensor(dell_smm, attr) for name, attr in (
+            ("fan1", "fan1_input"), ("fan2", "fan2_input"), ("pwm1", "pwm1"), ("pwm2", "pwm2"),
+        )},
+        "pp": pp, "turbo": turbo, "epp": epp, "rtx": rtx_state, "tlp": tlp_state,
+    }
+
+
+def apply_thermal_profile(mode, *, authenticate=False):
+    if mode not in read_text(PP_CHOICES).split():
+        raise RuntimeError(f"The firmware does not offer the {mode} profile.")
+    content = (
+        "# Managed by Dusky Cooling: persist Dell Precision thermal profile across TLP changes/reboots.\n"
+        f'PLATFORM_PROFILE_ON_PRF="{mode}"\n'
+        f'PLATFORM_PROFILE_ON_BAL="{mode}"\n'
+        f'PLATFORM_PROFILE_ON_SAV="{mode}"\n'
+    )
+    script = (
+        "set -e; "
+        "exec 9>/run/lock/dusky-cooling-profile.lock; flock -x 9; "
+        "previous=$(cat \"$4\"); "
+        "tmp=\"$(mktemp /etc/tlp.d/.92-dusky-dell-cool-thermal.XXXXXX)\"; "
+        "trap 'if [ -e \"$tmp\" ]; then unlink \"$tmp\"; fi' EXIT; "
+        "printf '%s' \"$1\" > \"$tmp\"; "
+        "chmod 0644 \"$tmp\"; "
+        "if ! printf '%s' \"$3\" > \"$4\" || [ \"$(cat \"$4\")\" != \"$3\" ] || "
+        "! mv -f \"$tmp\" \"$2\"; then "
+        "printf '%s' \"$previous\" > \"$4\"; exit 1; fi"
+    )
+    cooling_write("sh", "-c", script, "sh", content, str(TLP_DROPIN), mode, str(PP_PATH),
+                  authenticate=authenticate)
+    label = PP_META.get(mode, (mode, ""))[0]
+    notify(f"Thermal profile set to {label} (immediate & persistent)")
+
+
+def apply_tlp_mode(mode):
+    if not TLP_TOGGLE.is_file():
+        raise RuntimeError("tlp_mode_toggle.sh not found")
+    res = run(str(TLP_TOGGLE), mode, timeout=10)
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip() or res.stdout.strip() or f"TLP {mode} failed")
+    # Dusky's TLP helper verifies the selection and sends its own notification.
+
+
+def toggle_turbo(value=None, *, authenticate=False):
+    cur = read_text(TURBO_PATH)
+    if cur not in {"0", "1"}:
+        raise RuntimeError("Intel Turbo Boost control is unavailable.")
+    new_val = value if value is not None else ("0" if cur == "1" else "1")
+    if cur != new_val:
+        cooling_write("sh", "-c", 'printf "%s" "$1" > "$2"', "sh", new_val, str(TURBO_PATH),
+                      authenticate=authenticate)
+    if read_text(TURBO_PATH) != new_val:
+        raise RuntimeError("The requested Turbo Boost setting did not take effect.")
+    notify(f"CPU Turbo Boost {'Disabled (cooler/quieter)' if new_val == '1' else 'Enabled'}")
+
+
+def set_epp(value, *, authenticate=False):
+    policies = epp_policies()
+    if value not in epp_choices(policies):
+        raise RuntimeError(f"EPP {value} is unavailable across the active CPU policies.")
+    script = """
+set -e
+value=$1
+shift
+exec 9>/run/lock/dusky-cooling-epp.lock
+flock -x 9
+declare -A previous
+changed=()
+for policy do
+    test -w "$policy"
+    previous[$policy]=$(cat "$policy")
+done
+rollback() {
+    for policy in "${changed[@]}"; do
+        printf '%s' "${previous[$policy]}" > "$policy" ||
+            printf 'Could not restore %s\n' "$policy" >&2
+    done
+}
+trap rollback EXIT
+for policy do
+    changed+=("$policy")
+    printf '%s' "$value" > "$policy"
+    actual=$(cat "$policy")
+    if [[ $actual != "$value" && ! ( $value == default && $actual == balance_performance ) ]]; then
+        printf 'EPP readback for %s was %s\n' "$policy" "$actual" >&2
+        exit 1
+    fi
+done
+trap - EXIT
+"""
+    cooling_write("bash", "-c", script, "bash", value, *map(str, policies), authenticate=authenticate)
+    notify(f"CPU EPP set to {value}")
+
+
+def pick_epp(current_epp):
+    avail = epp_choices(epp_policies())
+    descs = {
+        "default": "Hardware default",
+        "performance": "Max clocks & boost responsiveness",
+        "balance_performance": "Balanced toward performance",
+        "balance_power": "Balanced toward efficiency & lower heat",
+        "power": "Minimum clocks & heat",
+    }
+    entries = []
+    for opt in avail:
+        active = "  [Active]" if opt == current_epp else ""
+        entries.append((rofi_row("󰓅", f"{opt}{active}", descs.get(opt, ""), meta=opt), opt))
+    entries.append((rofi_row("󰌍", "Back", "Return to Dusky Cooling", meta="back"), None))
+    idx = select("󰓅  CPU Energy/Perf Preference",
+                 f"<b>Current EPP:</b>  <span alpha='85%'>{html.escape(current_epp)}</span>",
+                 [r for r, _ in entries], width=520)
+    return entries[idx][1] if idx is not None else None
+
+
+def show_sensors_detail(t):
+    msg = (
+        f"<b>CPU Package:</b>  {t['cpu_c']}   <span alpha='40%'>│</span>   "
+        f"<b>EC Temp3:</b>  {t['ec_c']}\n"
+        f"<b>Fans:</b>  {t['fan1']} / {t['fan2']} RPM   <span alpha='40%'>│</span>   "
+        f"<b>PWM:</b>  {t['pwm1']} / {t['pwm2']}\n"
+        f"<b>Thermal Profile:</b>  {html.escape(PP_META.get(t['pp'], (t['pp'], ''))[0])}   "
+        f"<span alpha='40%'>│</span>   <b>RTX:</b>  {html.escape(t['rtx'])}\n"
+        f"<b>CPU Turbo:</b>  {t['turbo']}   "
+        f"<span alpha='40%'>│</span>   <b>EPP:</b>  {html.escape(t['epp'])}   "
+        f"<span alpha='40%'>│</span>   <b>TLP:</b>  {html.escape(t['tlp'])}"
+    )
+    entries = [
+        (rofi_row("󰑐", "Refresh", "Read live sensors again", meta="refresh"), "refresh"),
+        (rofi_row("󰌍", "Back", "Return to Dusky Cooling", meta="back"), "back"),
+    ]
+    idx = select("󰔏  Cooling Telemetry", msg, [r for r, _ in entries], width=560)
+    return idx == 0
+
+
+def apply_cooling_interactive(kind, value):
+    authenticate = False
+    initial_error = None
+    action = {
+        "pp": apply_thermal_profile, "turbo": toggle_turbo,
+        "epp": set_epp, "tlp": apply_tlp_mode,
+    }[kind]
+    while True:
+        if initial_error is not None:
+            error, initial_error = initial_error, None
+        else:
+            try:
+                if kind == "tlp":
+                    action(value)
+                else:
+                    action(value, authenticate=authenticate)
+                return
+            except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as failure:
+                error = failure
+        authenticate = False
+        detail = (str(error).strip().splitlines() or [type(error).__name__])[0]
+        rows = []
+
+        def add(key, label, description):
+            rows.append((key, rofi_row("󰑐", label, description)))
+
+        if isinstance(error, CoolingAuthorizationRequired):
+            add("authorize", "Authorize & Apply…", "Ask for Linux authorization and apply the same setting")
+        supported = {
+            "pp": lambda: value in read_text(PP_CHOICES).split(),
+            "turbo": lambda: read_text(TURBO_PATH) in {"0", "1"},
+            "epp": lambda: value in epp_choices(epp_policies()),
+            "tlp": lambda: os.access(TLP_TOGGLE, os.X_OK),
+        }[kind]()
+        if supported:
+            add("retry", "Retry Setting", "Apply the same requested value")
+        if kind == "epp" and epp_choices(epp_policies()):
+            add("choose-epp", "Choose Another CPU Preference", "See values available on every active CPU policy")
+        if kind == "pp" and read_text(PP_CHOICES).strip():
+            add("back", "Choose a Firmware Profile", "Return to the current list of firmware options")
+        if kind == "tlp" and value != "auto" and supported:
+            add("auto", "Restore Automatic TLP", "Return power policy selection to Dusky's TLP helper")
+        add("status", "View Live Cooling & Sensors", "Check actual readings and applied settings")
+        add("back", "Back", "Return to Dusky Cooling")
+        idx = select("Cooling Setting Failed", html.escape(detail), [row for _, row in rows], max_lines=8)
+        choice = rows[idx][0] if idx is not None else "back"
+        if choice == "authorize":
+            authenticate = True
+        elif choice == "choose-epp":
+            selected = pick_epp(telemetry()["epp"])
+            if selected is None:
+                return
+            value = selected
+        elif choice == "auto":
+            value = "auto"
+        elif choice == "status":
+            while show_sensors_detail(telemetry()):
+                pass
+            initial_error = error
+        elif choice == "back":
+            return
+
+
+def cooling_menu():
+    lock_fd = acquire_menu_lock()
+    if lock_fd is None:
+        return
+    try:
+        while True:
+            t = telemetry()
+            choices = read_text(PP_CHOICES).split()
+            entries = [(rofi_section("FIRMWARE THERMAL PROFILE"), None)] if choices else []
+            for mode in choices:
+                label, desc = PP_META.get(mode, (mode.capitalize(), ""))
+                tag = "  [Active]" if mode == t["pp"] else ""
+                glyph = {"cool": "󰜗", "balanced": "󰾅", "quiet": "󰖔", "performance": "󰓅"}.get(mode, "󰔏")
+                entries.append((rofi_row(glyph, f"{label}{tag}", desc, meta=f"{mode} {label}"), ("pp", mode)))
+
+            turbo_title = "Enable CPU Turbo Boost" if t["turbo"] == "Disabled" else "Disable CPU Turbo Boost"
+            turbo_desc = f"Currently {t['turbo'].lower()} · until TLP reapplies its policy"
+            entries.append((rofi_section("CPU & POWER TUNING"), None))
+            if t["turbo"] != "Unavailable":
+                entries.append((rofi_row("󱐋", turbo_title, turbo_desc, meta="turbo boost cpu temp quiet"), ("turbo", None)))
+            if epp_choices(epp_policies()):
+                entries.append((rofi_row("󰓅", f"CPU Energy/Perf ({t['epp']})", "Adjust until TLP reapplies its policy", meta="epp power governor"), ("epp", t["epp"])))
+            if os.access(TLP_TOGGLE, os.X_OK):
+                for mode, label in (("performance", "Performance"), ("balanced", "Balanced"),
+                                    ("power-saver", "Power Saver"), ("auto", "Automatic")):
+                    entries.append((rofi_row("󰂄", f"TLP Mode: {label}", meta=f"tlp {mode}"), ("tlp", mode)))
+            entries.append((rofi_row("󰔏", "Live Cooling & Sensors",
+                                     f"{t['fan1']}/{t['fan2']} RPM · CPU {t['cpu_c']} · RTX {t['rtx']}",
+                                     meta="sensors status rpm temp"), ("status", None)))
+
+            header = (
+                f"<b>CPU</b>  {t['cpu_c']}   <span alpha='40%'>│</span>   "
+                f"<b>Fans</b>  {t['fan1']}/{t['fan2']} RPM   <span alpha='40%'>│</span>   "
+                f"<b>Profile</b>  {html.escape(PP_META.get(t['pp'], (t['pp'], ''))[0])}   <span alpha='40%'>│</span>   "
+                f"<b>RTX</b>  {html.escape(t['rtx'])}"
+            )
+            idx = select(f"󰜗  {TITLE}", header, [r for r, _ in entries], width=560, max_lines=14)
+            if idx is None:
+                return
+            _, act = entries[idx]
+            if act is None:
+                continue
+            kind, val = act
+            if kind == "status":
+                while show_sensors_detail(telemetry()):
+                    pass
+                continue
+            if kind == "epp":
+                val = pick_epp(val)
+                if val is None:
+                    continue
+            if kind == "turbo":
+                val = "0" if t["turbo"] == "Disabled" else "1"
+            apply_cooling_interactive(kind, val)
+    finally:
+        os.close(lock_fd)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", nargs="?", default="menu", choices=("menu", "status", "set"))
+    parser.add_argument("value", nargs="?")
+    args = parser.parse_args()
+    if args.action == "status":
+        t = telemetry()
+        print(f"Profile: {t['pp']} ({PP_META.get(t['pp'], (t['pp'], ''))[0]})")
+        print(f"CPU: {t['cpu_c']} | EC: {t['ec_c']} | Fans: {t['fan1']}/{t['fan2']} RPM (pwm {t['pwm1']}/{t['pwm2']})")
+        print(f"Turbo: {t['turbo']} | EPP: {t['epp']} | TLP: {t['tlp']} | RTX: {t['rtx']}")
+        return
+    if args.action == "set":
+        if args.value not in PP_META:
+            parser.error(f"Choose one of: {', '.join(PP_META)}")
+        apply_thermal_profile(args.value)
+        return
+    cooling_menu()
+
+
+if __name__ == "__main__":
+    if os.environ.get("DUSKY_COOLING_ASKPASS") == "1" and sys.argv[1:] == ["Authorize Dusky Cooling"]:
+        sys.exit(cooling_askpass())
+    try:
+        main()
+    except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as err:
+        print(err, file=sys.stderr)
+        notify(str(err).splitlines()[0], urgent=True)
+        sys.exit(1)

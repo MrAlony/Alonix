@@ -1,0 +1,2 @@
+-- User custom keybinds (loaded after source.keybinds and source.alonix_defaults).
+-- Add personal overrides here or manage via `alonix set hyprland ...`.

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Dusky Cooling
+Comment=Instant thermal profile, fan telemetry, and CPU boost controls
+Icon=sensors-temperature-symbolic
+TryExec=/usr/bin/dusky-cooling
+Exec=dusky-run /usr/bin/dusky-cooling
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=Cooling;Fans;Thermal;Turbo;TLP;Temperature;Dell;

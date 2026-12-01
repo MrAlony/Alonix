@@ -1,39 +1,275 @@
+/*
+ * ROFI THEME - ARCH LINUX / HYPRLAND
+ * Mode: Opaque / Solid Background
+ */
+
 configuration {
-  modi: "drun,run";
-  show-icons: true;
-  font: "DejaVu Sans Mono 12";
+    /* ─────────────────────────────────────────────────────────────────────
+       Display & Font
+       ───────────────────────────────────────────────────────────────────── */
+    show-icons:     true;
+    icon-theme:     "Papirus-Dark";
+    font:           "JetBrainsMono Nerd Font 11";
+    /* ─────────────────────────────────────────────────────────────────────
+       Text Layout / Mode Labels
+       ───────────────────────────────────────────────────────────────────── */
+    display-drun:       "󰀻  Apps";
+    display-run:        "󰆍  Run";
+    display-clipboard:  "󰅌  Clip";
+    /* ─────────────────────────────────────────────────────────────────────
+       Keybindings - General
+       ───────────────────────────────────────────────────────────────────── */
+    kb-cancel:              "Escape";
+    kb-remove-char-back:    "BackSpace,Shift+BackSpace";
+    kb-accept-entry:        "Return,KP_Enter";
+    /* ─────────────────────────────────────────────────────────────────────
+       Keybindings - Custom Actions (for clipboard script)
+       
+       kb-custom-1 (Alt+u) → Pin/Unpin item     → Returns exit code 10
+       kb-custom-2 (Alt+y) → Delete item        → Returns exit code 11
+       ───────────────────────────────────────────────────────────────────── */
+    kb-custom-1:            "Alt+u";
+    kb-custom-2:            "Alt+y";
+    kb-custom-3:            "Alt+t";
+    /* ─────────────────────────────────────────────────────────────────────
+       Mouse - Single primary-click activates an entry
+       (rofi's default is double-click, which is unintuitive for users
+       who reach for the mouse to pick an item from the visible list).
+       me-select-entry must be cleared first because MousePrimary is
+       bound there by default; rofi refuses to bind the same event twice.
+       ───────────────────────────────────────────────────────────────────── */
+    me-select-entry:        "";
+    me-accept-entry:        "MousePrimary";
+    /* ─────────────────────────────────────────────────────────────────────
+       Frecency-aware search
+
+       Rofi already tracks launch counts in ~/.cache/rofi3.druncache, but
+       its defaults don't use that signal once you start typing. These
+       three turn it on:
+
+         - sort + fzf      → score by match quality, with launch history
+                              breaking ties (PowerToys / Albert style).
+         - matching fuzzy  → forgiving typos ("netweok" still finds the
+                              Network apps).
+         - drun-match-fields drops `categories` so Firefox stops matching
+           every Network/WebBrowser query just because its .desktop file
+           lists those categories.
+       ───────────────────────────────────────────────────────────────────── */
+    sort:                   true;
+    sorting-method:         "fzf";
+    matching:               "fuzzy";
+    drun-match-fields:      "name,generic,exec,keywords";
+    /* ─────────────────────────────────────────────────────────────────────
+       Behavior Tweaks
+       ───────────────────────────────────────────────────────────────────── */
+    scroll-method:          0;
+    click-to-exit:          true;
+    run-command:            "dusky-run {cmd}";
+    run-shell-command:      "dusky-run {terminal} -e {cmd}";
+    drun-use-gio:           false;
 }
+
+/* --- Import Colors --- */
+@import "../../.config/matugen/generated/rofi-colors.rasi"
 
 * {
-  bg: #11111be6;
-  fg: #cdd6f4;
-  accent: #ff9e64;
-  background-color: transparent;
-  text-color: @fg;
+    /* =====================================================================
+       1. SEMANTIC VARIABLES (Renamed to avoid recursion loop)
+       ===================================================================== */
+    
+    /* Backgrounds */
+    var-win-bg:           @surface;
+    var-input-bg:         @surface-container-high;
+    var-urgent-bg:        @error-container;
+    var-active-bg:        @primary;
+    var-message-bg:       @surface-container;
+    /* Text Colors */
+    var-text-def:         @on-surface;
+    var-text-dim:         @on-surface-variant;
+    var-text-urgent:      @on-error-container;
+    var-text-active:      @on-primary;
+    
+    /* Borders */
+    var-border:           @outline;
+    /* =====================================================================
+       2. ROFI INTERNAL VARIABLES
+       ===================================================================== */
+    
+    /* Global Properties */
+    background-color:     @var-win-bg;
+    text-color:           @var-text-def;
+    border-color:         @var-border;
+    /* Element States (Normal) */
+    normal-background:            transparent;
+    normal-foreground:            @var-text-def;
+    alternate-normal-background:  transparent;
+    alternate-normal-foreground:  @var-text-def;
+    /* Element States (Selected/Active) */
+    selected-normal-background:   @var-active-bg;
+    selected-normal-foreground:   @var-text-active;
+    active-background:            @var-active-bg;
+    active-foreground:            @var-text-active;
+    /* Element States (Urgent) */
+    urgent-background:            @var-urgent-bg;
+    urgent-foreground:            @var-text-urgent;
+    selected-urgent-background:   @var-urgent-bg;
+    selected-urgent-foreground:   @var-text-urgent;
 }
+
+/* =====================================================================
+   Layout Structure
+   ===================================================================== */
 
 window {
-  background-color: @bg;
-  border: 2px;
-  border-color: @accent;
-  border-radius: 12px;
-  width: 600px;
-  padding: 16px;
+    location:           center;
+    anchor:             center;
+    width:              520px;
+
+    background-color:   @var-win-bg;
+    border:             2px;
+    border-radius:      14px;
+    padding:            18px;
 }
+
+mainbox {
+    children:           [ inputbar, message, listview ];
+    spacing:            12px;
+    background-color:   transparent;
+    border:             0;
+    padding:            0;
+}
+
+/* =====================================================================
+   Input Bar
+   ===================================================================== */
 
 inputbar {
-  padding: 8px 12px;
-  border-radius: 8px;
-  background-color: #1e1e2e;
+    children:           [ prompt, entry ];
+    spacing:            10px;
+    padding:            10px 14px;
+    border-radius:      10px;
+    background-color:   @var-input-bg;
+    text-color:         @var-text-def;
 }
+
+prompt {
+    enabled:            true;
+    background-color:   transparent;
+    text-color:         @var-text-dim;
+    font:               "JetBrainsMono Nerd Font Bold 11";
+}
+
+entry {
+    placeholder:        "Filter…";
+    placeholder-color:  @var-text-dim;
+    background-color:   transparent;
+    text-color:         @var-text-def;
+    cursor:             text;
+}
+
+/* =====================================================================
+   Message Bar (Help text for clipboard mode)
+   ===================================================================== */
+
+message {
+    background-color:   transparent;
+    border:             0;
+    padding:            0;
+}
+
+textbox {
+    background-color:   @var-message-bg;
+    text-color:         @var-text-dim;
+    padding:            9px 14px;
+    border-radius:      8px;
+    markup:             true;
+    font:               "JetBrainsMono Nerd Font 9";
+    horizontal-align:   0.5;
+}
+
+/* =====================================================================
+   List View
+   ===================================================================== */
 
 listview {
-  lines: 8;
-  padding: 8px 0 0 0;
+    columns:            1;
+    lines:              9;
+    cycle:              true;
+    scrollbar:          false;
+    spacing:            6px;
+    fixed-height:       false;
+    dynamic:            true;
+    background-color:   transparent;
+    border:             0;
+    padding:            0;
 }
 
-element selected {
-  background-color: @accent;
-  text-color: #11111b;
-  border-radius: 6px;
+element {
+    padding:            9px 12px;
+    border-radius:      8px;
+    cursor:             pointer;
+    spacing:            10px;
+    border:             0;
+}
+
+element-icon {
+    size:               1.3em;
+    vertical-align:     0.5;
+    background-color:   transparent;
+    text-color:         inherit;
+    cursor:             inherit;
+}
+
+element-text {
+    vertical-align:     0.5;
+    background-color:   transparent;
+    text-color:         inherit;
+    highlight:          bold underline;
+    cursor:             inherit;
+    /* Left-align text tightly */
+    horizontal-align:   0;
+}
+
+/* =====================================================================
+   State Specific Styling
+   ===================================================================== */
+
+element normal.normal {
+    background-color: @normal-background;
+    text-color:       @normal-foreground;
+}
+element alternate.normal {
+    background-color: @alternate-normal-background;
+    text-color:       @alternate-normal-foreground;
+}
+
+element selected.normal {
+    background-color: @selected-normal-background;
+    text-color:       @selected-normal-foreground;
+}
+element selected.active {
+    background-color: @selected-normal-background;
+    text-color:       @selected-normal-foreground;
+}
+element selected.urgent {
+    background-color: @selected-urgent-background;
+    text-color:       @selected-urgent-foreground;
+}
+
+element normal.active {
+    background-color: @active-background;
+    text-color:       @active-foreground;
+}
+element alternate.active {
+    background-color: @active-background;
+    text-color:       @active-foreground;
+}
+
+element normal.urgent {
+    background-color: @urgent-background;
+    text-color:       @urgent-foreground;
+}
+element alternate.urgent {
+    background-color: @urgent-background;
+    text-color:       @urgent-foreground;
 }

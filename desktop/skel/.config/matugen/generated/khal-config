@@ -1,0 +1,59 @@
+[calendars]
+
+[[private]]
+path = ~/.local/share/khal/calendars/private
+type = calendar
+
+[locale]
+timeformat = %H:%M
+dateformat = %Y-%m-%d
+longdateformat = %Y-%m-%d
+datetimeformat = %Y-%m-%d %H:%M
+longdatetimeformat = %Y-%m-%d %H:%M
+firstweekday = 0
+
+[default]
+default_calendar = private
+highlight_event_days = True
+
+[view]
+min_calendar_display = 12
+monthdisplay = firstday
+theme = dark
+
+[palette]
+header = '', '', '', '#c0c1ff', '#35343a'
+footer = '', '', '', '#e4e1e9', '#35343a'
+line header = '', '', 'bold', '#e4e1e9', '#3f4178'
+alt header = '', '', 'bold', '#c8c5d0', ''
+bright = '', '', 'bold,standout', '#c0c1ff', '#35343a'
+list = '', '', '', '#e4e1e9', '#1b1b21'
+list focused = '', '', 'bold', '#292a60', '#c0c1ff'
+edit = '', '', '', '#e4e1e9', '#1b1b21'
+edit focus = '', '', 'bold', '#292a60', '#c0c1ff'
+button = '', '', '', '#e1e0ff', '#3f4178'
+button focused = '', '', 'bold', '#292a60', '#c0c1ff'
+reveal focus = '', '', '', '#e4e1e9', '#35343a'
+today focus = '', '', 'bold', '#46263a', '#e9b9d3'
+today = '', '', '', '#ffd8ec', '#5f3c51'
+date header = '', '', '', '#c8c5d0', '#1b1b21'
+date header focused = '', '', '', '#e4e1e9', '#3f4178'
+date header selected = '', '', '', '#e2e0f9', '#454559'
+dayname = '', '', '', '#c8c5d0', ''
+monthname = '', '', '', '#c0c1ff', '#1b1b21'
+weeknumber_right = '', '', '', '#c8c5d0', ''
+alert = '', '', '', '#690005', '#ffb4ab'
+mark = '', '', '', '#46263a', '#e9b9d3'
+frame = '', '', '', '#918f9a', '#1b1b21'
+frame focus = '', '', '', '#c0c1ff', '#1b1b21'
+frame focus color = '', '', '', '#c0c1ff', '#1b1b21'
+frame focus top = '', '', '', '#e9b9d3', '#1b1b21'
+eventcolumn = '', '', '', '#e4e1e9', '#1b1b21'
+eventcolumn focus = '', '', '', '#e4e1e9', '#1b1b21'
+calendar = '', '', '', '#e4e1e9', '#1b1b21'
+calendar focus = '', '', '', '#e4e1e9', '#1b1b21'
+editbx = '', '', '', '#e4e1e9', '#35343a'
+editcp = '', '', '', '#e2e0f9', '#454559'
+popupbg = '', '', 'bold', '#e4e1e9', '#35343a'
+popupper = '', '', '', '#e1e0ff', '#3f4178'
+caption = '', '', '', '#c8c5d0', ''

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Dusky GPU
+Comment=Choose Intel or RTX for apps and manage Windows GPU handoff
+Icon=preferences-system
+TryExec=/usr/bin/dusky-gpu
+Exec=dusky-run /usr/bin/dusky-gpu
+Terminal=false
+Categories=Settings;
+Keywords=GPU;RTX;Intel;NVIDIA;Windows;

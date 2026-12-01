@@ -3,7 +3,7 @@ use crate::fs_atomic::atomic_write;
 use crate::zones::{AlonixPaths, ProfileState};
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn run_git(dir: &Path, args: &[&str]) -> io::Result<String> {
@@ -26,10 +26,19 @@ pub fn init_profile(paths: &AlonixPaths) -> io::Result<()> {
     fs::create_dir_all(paths.profile_dir.join("overrides"))?;
     fs::create_dir_all(paths.profile_dir.join("machines").join(&paths.machine_id))?;
 
-    // Seed missing desktop configs from /usr/share/alonix/skel/.config without overwriting user edits
-    let skel_cfg = paths.system_dir.join("skel/.config");
-    if skel_cfg.exists() {
-        seed_missing_dir(&skel_cfg, &paths.config_dir)?;
+    // Seed missing desktop configs, wallpapers, and user_scripts from /usr/share/alonix/skel/
+    let skel_root = paths.system_dir.join("skel");
+    if skel_root.exists() {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            seed_missing_dir(&skel_root, &home)?;
+            let theme_img = home.join(".config/dusky/settings/dusky_theme/current_image");
+            if let Ok(raw) = fs::read_to_string(&theme_img) {
+                if raw.contains("$HOME") {
+                    let expanded = raw.replace("$HOME", &home.to_string_lossy());
+                    let _ = atomic_write(&theme_img, expanded.as_bytes());
+                }
+            }
+        }
     }
 
     if !paths.profile_dir.join(".git").exists() {
@@ -63,10 +72,17 @@ fn seed_missing_dir(src: &Path, dst: &Path) -> io::Result<()> {
         let entry = entry?;
         let sp = entry.path();
         let dp = dst.join(entry.file_name());
-        if sp.is_dir() {
+        let meta = fs::symlink_metadata(&sp)?;
+        if meta.file_type().is_symlink() {
+            if !dp.exists() && fs::symlink_metadata(&dp).is_err() {
+                let target = fs::read_link(&sp)?;
+                std::os::unix::fs::symlink(target, &dp)?;
+            }
+        } else if meta.is_dir() {
             seed_missing_dir(&sp, &dp)?;
         } else if !dp.exists() {
             fs::copy(&sp, &dp)?;
+            fs::set_permissions(&dp, meta.permissions())?;
         }
     }
     Ok(())

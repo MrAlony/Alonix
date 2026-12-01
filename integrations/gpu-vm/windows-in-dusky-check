@@ -1,0 +1,78 @@
+#!/bin/bash
+# Read-only checks for the Precision 7770 Windows in Dusky configuration.
+set -uo pipefail
+export LC_ALL=C
+problems=0
+
+check() {
+    local label=$1
+    shift
+    if "$@" >/dev/null 2>&1; then
+        printf 'OK    %s\n' "$label"
+    else
+        printf 'CHECK %s\n' "$label"
+        ((problems += 1))
+    fi
+}
+
+pci=/sys/bus/pci/devices
+bridge="$pci/0000:00:01.0"
+gpu="$pci/0000:01:00.0"
+audio="$pci/0000:01:00.1"
+virsh=(virsh -c qemu:///system)
+vm=win11-baremetal
+domain_xml=$("${virsh[@]}" dumpxml --inactive "$vm")
+domain_info=$("${virsh[@]}" dominfo "$vm")
+tlp_conf=$(tlp-stat -c)
+firmware=$(efibootmgr)
+descriptor=/var/lib/libvirt/images/win11_baremetal.vmdk
+mapfile -t partitions < <(tr -d '\000' < "$descriptor" |
+    awk '$1 == "RW" && $3 == "FLAT" && $4 ~ /^"\/dev\/disk\/by-partuuid\// {
+        gsub(/"/, "", $4); print $4
+    }' | sort -u)
+
+partition_rules=/etc/udev/rules.d/99-windows-vm-partitions.rules
+check 'Local bridge and Windows partition rules parse' udevadm verify \
+    /etc/udev/rules.d/81-windows-in-dusky-rtx-bridge.rules "$partition_rules"
+check 'TLP preserves the bridge, RTX and HDMI audio policy' \
+    grep -Fq 'RUNTIME_PM_DENYLIST="00:01.0 01:00.0 01:00.1"' <<< "$tlp_conf"
+for device in "$bridge" "$gpu" "$audio"; do
+    check "${device##*/} allows runtime suspend" grep -qx auto "$device/power/control"
+    printf '      %s %s\n' "$(<"$device/power/runtime_status")" "$(<"$device/power_state")"
+done
+
+if [[ $(readlink "$gpu/driver" || true) == */nvidia ]]; then
+    check 'NVIDIA reports runtime D3 enabled' grep -Eq '^Runtime D3 status:[[:space:]]+Enabled' \
+        /proc/driver/nvidia/gpus/0000:01:00.0/power
+    check 'The loaded NVIDIA module matches the installed module' \
+        test "$(</sys/module/nvidia/srcversion)" = "$(modinfo -F srcversion nvidia)"
+    check 'The RTX primary DRM node uses the offload seat' grep -qx ID_SEAT=seat-rtx-offload \
+        <<< "$(udevadm info -q property -n /dev/dri/by-path/pci-0000:01:00.0-card)"
+else
+    printf '      Run with the RTX on Linux to verify the loaded NVIDIA driver and offload seat.\n'
+fi
+check 'Hyprland local overlay includes the Intel desktop rule' grep -Fxq \
+    'require("edit_here.source.windows_in_dusky_intel")' "$HOME/.config/hypr/edit_here/source/environment_variables.lua"
+check 'Windows has no libvirt autostart' grep -Eq '^Autostart:[[:space:]]+disable$' <<< "$domain_info"
+check 'Previous Windows sessions are not restarted at Linux boot' grep -Fxq ON_BOOT=ignore /etc/conf.d/libvirt-guests
+check 'The expected disk descriptor is attached' grep -Fq "source file='$descriptor'" <<< "$domain_xml"
+check 'The Windows descriptor has four distinct persistent block references' test "${#partitions[@]}" -eq 4
+for partition in "${partitions[@]}"; do
+    check "Partition ${partition##*/} is present" test -b "$partition"
+    check 'Libvirt allows the persistent disk reference' grep -Fq "\"$partition\"" /etc/libvirt/qemu.conf
+    check 'udev recognizes the partition UUID' grep -Fq "${partition##*/}" "$partition_rules"
+    check 'The physical partition has the expected permissions' \
+        test "$(stat -Lc '%G %a' "$partition")" = 'kvm 660'
+done
+check 'Looking Glass uses Dusky shared memory' grep -Fq "model type='ivshmem-plain'" <<< "$domain_xml"
+check 'Both RTX functions use managed libvirt assignment' test "$(grep -c "hostdev.*managed='yes'" <<< "$domain_xml")" -eq 2
+check 'Windows guest CPU keeps nested virtualization disabled' grep -Fq "<feature policy='disable' name='vmx'/>" <<< "$domain_xml"
+check 'Windows guest CPU keeps the 39-bit VFIO address limit' grep -Fq "<maxphysaddr mode='passthrough' limit='39'/>" <<< "$domain_xml"
+check 'The boot menu loads Linux Boot Manager first' grep -Eq '^BootOrder: 0004(,|$)' <<< "$firmware"
+check 'Firmware has one Windows Boot Manager' test "$(grep -c 'Windows Boot Manager' <<< "$firmware")" -eq 1
+
+if (( problems )); then
+    printf '\n%d check(s) need attention.\n' "$problems"
+    exit 1
+fi
+printf '\nConfiguration checks passed.\n'

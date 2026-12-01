@@ -1,0 +1,65 @@
+#!/usr/bin/python3
+import fcntl
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+RUNTIME = Path(os.environ["XDG_RUNTIME_DIR"]) / "dusky-desktop"
+STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "dusky-desktop"
+PACKAGE = re.compile(r"[a-zA-Z0-9@_+.][a-zA-Z0-9@_+.-]*\Z")
+REPO = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*\Z")
+
+
+def transaction_command(action, target=""):
+    import shutil
+    aur = shutil.which("paru")
+    if action == "upgrade" and not target:
+        return [aur, "-Syu"] if aur else ["sudo", "pacman", "-Syu"]
+    if action == "update":
+        if PACKAGE.fullmatch(target):
+            return [aur, "-Syu", "--", target] if aur else ["sudo", "pacman", "-Syu", "--", target]
+        repo, sep, name = target.partition("/")
+        if sep and REPO.fullmatch(repo) and PACKAGE.fullmatch(name):
+            if repo == "aur" and aur:
+                return [aur, "-Syu", "--", target]
+            return ["sudo", "pacman", "-Syu", "--", target]
+    if action == "remove" and PACKAGE.fullmatch(target):
+        return ["sudo", "pacman", "-Rns", "--", target]
+    if action == "install":
+        repo, sep, name = target.partition("/")
+        if sep and REPO.fullmatch(repo) and PACKAGE.fullmatch(name):
+            if repo == "aur" and aur:
+                return [aur, "-S", "--needed", "--", target]
+            return ["sudo", "pacman", "-S", "--needed", "--", target]
+    raise ValueError("Invalid package operation or target")
+
+
+def transact(action, target=""):
+    args = transaction_command(action, target)
+    RUNTIME.mkdir(mode=0o700, exist_ok=True)
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        with (RUNTIME / "package.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with tempfile.NamedTemporaryFile(dir=STATE, prefix=f"{action}-", suffix=".log", delete=False) as output:
+                log = output.name
+            print(f"\n{action.title()} {target or 'system packages'}\n", flush=True)
+            result = subprocess.call(["script", "-efq", "--log-out", log, "--", *args])
+    except BlockingIOError:
+        print("Another Store transaction is running.", file=sys.stderr)
+        return 1
+    except OSError as error:
+        print(error, file=sys.stderr)
+        return 1
+    summary = "Completed" if result == 0 else f"Transaction failed or was cancelled (status {result})"
+    print(f"\n{summary}\nLog: {log}", flush=True)
+    return result
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] in (["update-alonix"], ["update-dusky"]):
+        os.execv("/usr/bin/alonix", ["/usr/bin/alonix", "update", "--apply"])
+    raise SystemExit(transact(*sys.argv[1:]))

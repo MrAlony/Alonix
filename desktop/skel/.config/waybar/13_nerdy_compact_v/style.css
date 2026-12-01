@@ -1,0 +1,323 @@
+/*
+ * ~/.config/waybar/style.css
+ * Compact Vertical Layout - Centered Modules & Adaptive Network
+ */
+
+@import url("../matugen/generated/waybar-colors.css");
+
+/* ─────────────────────────────────────────────────────────────────────────────
+   TRANSLUCENCY CONTROLS (GLASSY MODE)
+   Tweak the decimals (0.0 to 1.0) here to adjust granular glassiness.
+   ───────────────────────────────────────────────────────────────────────────── */
+@define-color glass_bar         alpha(@background, 0.55);
+@define-color glass_module      alpha(@surface_container_highest, 0.55);
+@define-color glass_tooltip     alpha(@surface_container, 0.55);
+@define-color glass_active_ws   alpha(@primary, 0.55);
+@define-color glass_urgent_ws   alpha(@error, 0.55);
+@define-color glass_border      alpha(@outline_variant, 1.0);
+
+/* ─────────────────────────────────────────────────────────────────────────────
+   TRANSPARENCY TOGGLE
+   ───────────────────────────────────────────────────────────────────────────── */
+
+/* WAYBAR_OPAQUE_SWITCH_START
+
+@define-color glass_bar         @background;
+@define-color glass_module      @surface_container_highest;
+@define-color glass_tooltip     @surface_container;
+@define-color glass_active_ws   @primary_container;
+@define-color glass_urgent_ws   @error_container;
+@define-color glass_border      @outline_variant;
+
+WAYBAR_OPAQUE_SWITCH_END */
+
+/* ===================================================================
+ * GLOBAL
+ * =================================================================== */
+
+* {
+    font-family: "JetBrainsMono Nerd Font Propo", "JetBrainsMono Nerd Font", sans-serif;
+    font-size: 10px;
+    font-weight: 600;
+    font-feature-settings: "tnum";
+    min-height: 0;
+    min-width: 0;
+    border: none;
+    border-radius: 0;
+    padding: 0;
+    margin: 0;
+}
+
+window#waybar {
+    background: @glass_bar;
+    background-image: linear-gradient(to bottom,
+        mix(@glass_bar, @primary, 0.035),
+        @glass_bar,
+        mix(@glass_bar, @tertiary, 0.035));
+    color: @on_surface;
+    border: none;
+}
+
+window#waybar.left {
+    border-right: 1px solid @glass_border;
+}
+
+window#waybar.right {
+    border-left: 1px solid @glass_border;
+}
+
+tooltip {
+    background: @glass_tooltip;
+    color: @on_surface;
+    border: 1px solid @glass_border;
+    border-radius: 4px;
+}
+
+tooltip label {
+    padding: 5px;
+}
+
+/* ===================================================================
+ * MODULE BASE & GROUPS
+ * =================================================================== */
+
+.modules-left > widget > *,
+.modules-center > widget > *,
+.modules-right > widget > * {
+    margin: 4px 0px;
+}
+
+/* Groups provide spacing; only the clock has a pill background. */
+box#media, box#hardware, box#updates-drawer, box#utils, box#bottom {
+    background-color: transparent;
+    border-radius: 0;
+    padding: 6px 0px;
+    margin: 4px 0px;
+}
+
+/* --- Internal Module Spacing --- */
+#battery, #cpu, #memory, #custom-temperature,
+#pulseaudio, #backlight, #network, #tray,
+#custom-theme, #custom-power, #custom-notification, #custom-inhibit-suspend,
+#custom-app-tray, #custom-network, #custom-audiorouter, #custom-cava,
+#custom-updates, #custom-updates-trigger {
+    padding: 0px;
+    margin: 3px 0px;
+    background-color: transparent;
+    transition: all 0.2s ease-in-out;
+}
+
+/* Keep group boundaries compact and leave 8px between top modules. */
+.modules-left > widget > *,
+box#media,
+box#hardware,
+box#updates-drawer {
+    padding: 0;
+    margin: 0;
+}
+
+#battery,
+#pulseaudio,
+#backlight,
+#cpu,
+#memory,
+#custom-temperature {
+    padding: 0;
+    margin: 4px 0;
+}
+
+/* Waybar v0.16.0 moves .module onto the label inside the anonymous horizontal box.
+ * Force all custom module labels to span the full 23px rail width so xalign/justify centers them. */
+widget > box > label.module,
+box.module > label {
+    min-width: 23px;
+}
+
+/* ===================================================================
+ * MODULE SPECIFIC
+ * =================================================================== */
+
+/* --- Workspaces: Vertical Numbers --- */
+#workspaces {
+    margin: 0px 0;
+    background: transparent;
+    border-radius: 0px;
+}
+
+#workspaces button {
+    padding: 3px 0px;
+    margin: 2px 2px;
+    min-width: 14px;
+    border-radius: 6px;
+    color: @secondary;
+    background-color: transparent;
+    transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+#workspaces button.empty:not(.active):not(.urgent) {
+    color: alpha(@on_surface, 0.4);
+    background-color: transparent;
+    box-shadow: none;
+}
+
+/* Occupied (has windows) but not active: a soft bubble so it stands out
+   from empty persistent workspaces. Declared before .visible/.active/
+   :hover/.urgent so those still take precedence. */
+#workspaces button:not(.empty) {
+    background-color: alpha(@secondary_container, 0.5);
+    color: @on_secondary_container;
+}
+
+#workspaces button.active {
+    background-image: linear-gradient(145deg, alpha(@primary, 0.85), alpha(@tertiary, 0.7));
+    color: @on_primary;
+    font-weight: 900;
+    border-radius: 7px;
+    box-shadow: 0 1px 4px alpha(@primary, 0.35);
+}
+
+#workspaces button.urgent {
+    color: @error;
+    background-color: @glass_urgent_ws;
+}
+
+/* --- Clock and Bottom Gap Control --- */
+#clock {
+    font-weight: 900;
+    background-color: @glass_module;
+    background-image: linear-gradient(to bottom,
+        mix(@glass_module, @primary_container, 0.45), @glass_module);
+    border-radius: 6px;
+    color: @primary;
+    padding: 4px 0px;
+    margin-top: 4px;
+    margin-bottom: 0px;
+    margin-left: 2px;
+    margin-right: 2px;
+}
+
+box#bottom {
+    margin-top: 2px;
+}
+
+/* --- Palette Roles: Power & CPU / Audio / Light & Temperature --- */
+#battery { color: @primary; }
+#pulseaudio { color: @on_surface; }
+#backlight { color: @tertiary; }
+#cpu { color: @primary; }
+#memory { color: @secondary; }
+#custom-temperature { color: mix(@tertiary, @error, 0.28); }
+
+#cpu, #memory, #custom-temperature {
+    font-weight: bold;
+}
+
+#pulseaudio, #backlight {
+    font-weight: bold;
+}
+#pulseaudio.muted { color: @error; }
+#custom-temperature.critical { color: @error; }
+
+/* --- Battery --- */
+#battery {
+    font-weight: 700;
+}
+#battery.charging, #battery.plugged { color: @primary; }
+#battery.warning:not(.charging):not(.plugged) { color: @error; animation: blink-critical 1s infinite alternate; }
+#battery.critical:not(.charging):not(.plugged) { color: @error; }
+
+/* --- NETWORK METER DYNAMIC CLASSES --- */
+#custom-network {
+    font-size: 9px;
+    transition: color 0.1s ease-in-out, text-shadow 0.1s ease-in-out;
+    padding: 0;
+    margin: 4px 0;
+}
+/* Subtle when idling or browsing lightly */
+#custom-network.network-kb {
+    color: @secondary;
+    font-weight: bold;
+}
+/* Glowing Alert State when pulling massive bandwidth */
+#custom-network.network-mb {
+    color: @primary;
+    font-weight: 900;
+    text-shadow: 0 0 5px alpha(@primary, 0.7);
+}
+/* Absolute disconnect */
+#custom-network.network-disconnected {
+    color: @error;
+}
+
+/* --- Drawer Container & Tray Centering --- */
+.drawer,
+box.drawer,
+widget > box {
+    margin-left: 0px;
+    margin-right: 0px;
+}
+
+#tray {
+    margin: 2px 0px;
+    padding: 0px;
+}
+
+#tray > widget,
+#tray > widget > button {
+    margin: 0px;
+    padding: 0px;
+}
+
+/* --- Other Custom Modules --- */
+#custom-theme,
+#custom-notification,
+#custom-updates,
+#custom-updates-trigger {
+    min-width: 23px;
+    padding: 0px;
+    margin: 3px 0px;
+}
+
+#custom-power {
+    color: @error;
+    font-size: 12px;
+    margin: 4px 0;
+    padding: 0;
+}
+#custom-inhibit-suspend {
+    color: @secondary;
+    font-size: 10px;
+    margin: 4px 0 2px;
+    padding: 0;
+}
+#custom-inhibit-suspend.disabled { color: @error; }
+#custom-theme {
+    color: @tertiary;
+    font-size: 11px;
+    margin: 3px 0;
+    padding: 2px 0;
+}
+#custom-notification {
+    color: @primary;
+    font-size: 10px;
+    margin: 4px 0;
+    padding: 2px 0;
+}
+#custom-updates, #custom-updates-trigger { color: @tertiary; font-weight: bold; }
+
+/* --- Unified Hover States --- */
+#battery:hover, #clock:hover, #cpu:hover, #memory:hover, #custom-temperature:hover,
+#pulseaudio:hover, #backlight:hover, #custom-network:hover,
+#custom-theme:hover, #custom-power:hover, #custom-notification:hover,
+#custom-audiorouter:hover, #custom-app-tray:hover,
+#custom-updates:hover, #custom-updates-trigger:hover {
+    color: @primary;
+    text-shadow: 0 0 4px alpha(@primary, 0.5);
+}
+
+/* ===================================================================
+ * ANIMATIONS
+ * =================================================================== */
+@keyframes blink-critical {
+    to { color: @on_surface; }
+}

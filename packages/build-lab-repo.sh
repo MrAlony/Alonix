@@ -28,7 +28,7 @@ sed -i "s/^pkgver=.*/pkgver=${PKGVER}/; s/^pkgrel=.*/pkgrel=${PKGREL}/" "${BUILD
 
 (
   cd "$BUILD_TMP"
-  PKGDEST="$BUILD_TMP" ALONIX_SRC_DIR="$ROOT_DIR" makepkg -f --noconfirm
+  PKGDEST="$BUILD_TMP" ALONIX_SRC_DIR="$ROOT_DIR" makepkg -f -d --noconfirm
 )
 
 # Upload/copy package files FIRST, sign them, and update the signed repo database LAST

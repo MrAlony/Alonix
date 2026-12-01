@@ -1,45 +1,77 @@
 # Maintainer: Akarsh <alonix>
 pkgname=alonix-core
-pkgver=0.1.0
+pkgver=0.3.0
 pkgrel=1
-pkgdesc="Alonix core settings manager, 3-zone ownership engine, and desktop defaults"
+pkgdesc="Alonix core settings manager, 3-zone ownership engine, and full Dusky-derived desktop"
 arch=('x86_64')
 url="https://github.com/akarsh/alonix"
 license=('MIT')
-depends=('git' 'systemd' 'glibc')
+depends=(
+  'git' 'systemd' 'glibc' 'python' 'python-gobject' 'python-rich'
+  'hyprland' 'waybar' 'rofi' 'kitty' 'mako' 'awww' 'matugen'
+  'thunar' 'mousepad' 'papirus-icon-theme' 'ttf-jetbrains-mono-nerd'
+  'jq' 'socat' 'grim' 'slurp' 'wl-clipboard' 'cliphist' 'expac' 'fzf'
+  'hyprpolkitagent' 'xdg-desktop-portal-hyprland'
+  'brightnessctl' 'pamixer' 'playerctl'
+)
 makedepends=('cargo')
 provides=('alonix')
 source=()
 
 build() {
   cd "${ALONIX_SRC_DIR}/settings"
-  cargo build --release --locked
-  cd "${ALONIX_SRC_DIR}/integrations/spotlight-rs"
-  CARGO_TARGET_DIR="${srcdir}/spotlight-target" RUSTFLAGS="" cargo build --release --locked
+  CARGO_TARGET_DIR="${srcdir}/alonix-target" RUSTFLAGS="" cargo build --release --locked
+
+  for app in dusky_center dusky_papers dusky_tray; do
+    cd "${ALONIX_SRC_DIR}/integrations/${app}"
+    CFLAGS="-O2" CXXFLAGS="-O2" CARGO_TARGET_DIR="${srcdir}/${app}-target" RUSTFLAGS="" cargo build --release --locked
+  done
 }
 
 package() {
-  install -Dm755 "${ALONIX_SRC_DIR}/settings/target/release/alonix" "${pkgdir}/usr/bin/alonix"
-  install -Dm755 "${srcdir}/spotlight-target/release/dusky_spotlight" "${pkgdir}/usr/bin/alonix-spotlight"
-  ln -s alonix-spotlight "${pkgdir}/usr/bin/dusky_spotlight"
+  install -Dm755 "${srcdir}/alonix-target/release/alonix" "${pkgdir}/usr/bin/alonix"
   install -Dm755 "${ALONIX_SRC_DIR}/desktop/bin/alonix-run" "${pkgdir}/usr/bin/alonix-run"
   ln -s alonix-run "${pkgdir}/usr/bin/dusky-run"
 
+  # Dusky Rust UI binaries built from source (on-demand)
+  install -Dm755 "${srcdir}/dusky_center-target/release/dusky_center" "${pkgdir}/usr/bin/dusky_center"
+  install -Dm755 "${srcdir}/dusky_papers-target/release/dusky_papers" "${pkgdir}/usr/bin/dusky_papers"
+  install -Dm755 "${srcdir}/dusky_tray-target/release/dusky_tray" "${pkgdir}/usr/bin/dusky_tray"
+
+  # Canonical Spotlight + Store add-on
+  install -d "${pkgdir}/usr/share/alonix/desktop"
+  install -Dm755 "${ALONIX_SRC_DIR}/integrations/desktop/spotlight" "${pkgdir}/usr/share/alonix/desktop/spotlight"
+  install -Dm755 "${ALONIX_SRC_DIR}/integrations/desktop/store" "${pkgdir}/usr/share/alonix/desktop/store"
+  install -Dm755 "${ALONIX_SRC_DIR}/integrations/desktop/helper" "${pkgdir}/usr/share/alonix/desktop/helper"
+  install -Dm644 "${ALONIX_SRC_DIR}/integrations/desktop/catalog.toml" "${pkgdir}/usr/share/alonix/desktop/catalog.toml"
+  install -Dm644 "${ALONIX_SRC_DIR}/integrations/desktop/actions.toml" "${pkgdir}/usr/share/alonix/desktop/actions.toml"
+  ln -s /usr/share/alonix/desktop/spotlight "${pkgdir}/usr/bin/alonix-spotlight"
+  ln -s /usr/share/alonix/desktop/spotlight "${pkgdir}/usr/bin/dusky_spotlight"
+  ln -s /usr/share/alonix/desktop/store "${pkgdir}/usr/bin/alonix-store"
+  ln -s /usr/share/alonix/desktop/store "${pkgdir}/usr/bin/dusky_store"
+  ln -s /usr/share/alonix/desktop/helper "${pkgdir}/usr/bin/alonix-desktop-helper"
+  ln -s /usr/share/alonix/desktop/helper "${pkgdir}/usr/bin/dusky_desktop_helper"
+  install -Dm644 "${ALONIX_SRC_DIR}/integrations/desktop/dusky-desktop-store.desktop" "${pkgdir}/usr/share/applications/dusky-desktop-store.desktop"
+
+  # Cooling & Windows/GPU integrations
+  install -Dm755 "${ALONIX_SRC_DIR}/integrations/cooling/dusky-cooling" "${pkgdir}/usr/bin/dusky-cooling"
+  install -Dm644 "${ALONIX_SRC_DIR}/integrations/cooling/dusky-cooling.desktop" "${pkgdir}/usr/share/applications/dusky-cooling.desktop"
+  install -Dm755 "${ALONIX_SRC_DIR}/integrations/gpu-vm/windows-in-dusky" "${pkgdir}/usr/bin/windows-in-dusky"
+  install -Dm755 "${ALONIX_SRC_DIR}/integrations/gpu-vm/dusky-gpu" "${pkgdir}/usr/bin/dusky-gpu"
+  install -Dm755 "${ALONIX_SRC_DIR}/integrations/gpu-vm/windows-in-dusky-check" "${pkgdir}/usr/bin/windows-in-dusky-check"
+  install -Dm644 "${ALONIX_SRC_DIR}/integrations/gpu-vm/windows-in-dusky.desktop" "${pkgdir}/usr/share/applications/windows-in-dusky.desktop"
+  install -Dm644 "${ALONIX_SRC_DIR}/integrations/gpu-vm/dusky-gpu-control.desktop" "${pkgdir}/usr/share/applications/dusky-gpu-control.desktop"
+
+  # 3-zone defaults & curated pack
   install -Dm644 "${ALONIX_SRC_DIR}/desktop/defaults/kitty.toml" "${pkgdir}/usr/share/alonix/defaults/kitty.toml"
   install -Dm644 "${ALONIX_SRC_DIR}/desktop/defaults/hyprland.toml" "${pkgdir}/usr/share/alonix/defaults/hyprland.toml"
-  install -Dm644 "${ALONIX_SRC_DIR}/desktop/hypr/edit_here/hyprland.lua" "${pkgdir}/usr/share/alonix/hypr/edit_here/hyprland.lua"
-
-  install -Dm644 "${ALONIX_SRC_DIR}/desktop/skel/.config/hypr/hyprland.lua" "${pkgdir}/usr/share/alonix/skel/.config/hypr/hyprland.lua"
-  install -Dm644 "${ALONIX_SRC_DIR}/desktop/skel/.config/hypr/hyprland.conf" "${pkgdir}/usr/share/alonix/skel/.config/hypr/hyprland.conf"
-  install -Dm644 "${ALONIX_SRC_DIR}/desktop/hypr/edit_here/hyprland.lua" "${pkgdir}/usr/share/alonix/skel/.config/hypr/edit_here/hyprland.lua"
-  install -Dm644 "${ALONIX_SRC_DIR}/desktop/skel/.config/hypr/edit_here/alonix_keybinds.conf" "${pkgdir}/usr/share/alonix/skel/.config/hypr/edit_here/alonix_keybinds.conf"
-  install -Dm644 "${ALONIX_SRC_DIR}/desktop/skel/.config/waybar/config.jsonc" "${pkgdir}/usr/share/alonix/skel/.config/waybar/config.jsonc"
-  install -Dm644 "${ALONIX_SRC_DIR}/desktop/skel/.config/waybar/style.css" "${pkgdir}/usr/share/alonix/skel/.config/waybar/style.css"
-  install -Dm644 "${ALONIX_SRC_DIR}/desktop/skel/.config/rofi/config.rasi" "${pkgdir}/usr/share/alonix/skel/.config/rofi/config.rasi"
-  install -Dm644 "${ALONIX_SRC_DIR}/desktop/skel/.config/kitty/kitty.conf" "${pkgdir}/usr/share/alonix/skel/.config/kitty/kitty.conf"
-
   install -Dm644 "${ALONIX_SRC_DIR}/packs/midnight-ember/pack.toml" "${pkgdir}/usr/share/alonix/packs/midnight-ember/pack.toml"
   install -Dm644 "${ALONIX_SRC_DIR}/packs/midnight-ember/settings/kitty.toml" "${pkgdir}/usr/share/alonix/packs/midnight-ember/settings/kitty.toml"
+
+  # Full Dusky+Akarsh desktop skeleton (preserving symlinks & permissions)
+  install -d "${pkgdir}/usr/share/alonix/skel"
+  cp -a "${ALONIX_SRC_DIR}/desktop/skel/." "${pkgdir}/usr/share/alonix/skel/"
+  chmod -R a+rX "${pkgdir}/usr/share/alonix/skel/"
 
   install -Dm644 "${ALONIX_SRC_DIR}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
   install -Dm644 "${ALONIX_SRC_DIR}/NOTICE" "${pkgdir}/usr/share/licenses/${pkgname}/NOTICE"

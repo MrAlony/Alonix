@@ -1,0 +1,19 @@
+[Desktop Entry]
+Type=Application
+Name=Windows in Dusky
+Comment=Open Windows and manage the RTX handoff
+Icon=computer
+TryExec=/usr/bin/windows-in-dusky
+Exec=/usr/bin/windows-in-dusky
+Terminal=false
+Categories=System;Emulator;
+Keywords=Windows;Looking Glass;RTX;
+Actions=Open;Diagnostics;
+
+[Desktop Action Open]
+Name=Open Windows
+Exec=/usr/bin/windows-in-dusky open --interactive
+
+[Desktop Action Diagnostics]
+Name=Diagnostics
+Exec=kitty --hold /usr/bin/windows-in-dusky doctor

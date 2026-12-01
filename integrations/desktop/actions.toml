@@ -1,0 +1,246 @@
+[actions.store]
+group = ["Software"]
+label = "Find and Install Software"
+icon = "system-software-install"
+keywords = "store install search packages apps pacman paru Arch AUR"
+argv = ["/usr/bin/alonix-store"]
+
+[actions.installed]
+group = ["Software"]
+label = "Installed Software"
+icon = "system-software-install"
+keywords = "store uninstall remove packages"
+argv = ["/usr/bin/alonix-store", "--installed"]
+
+[actions.updates]
+group = ["Software"]
+label = "Software Updates"
+icon = "software-update-available"
+keywords = "store Arch AUR packages check updates"
+argv = ["/usr/bin/alonix-store", "--updates"]
+
+[actions.alonix_update]
+group = ["Software"]
+label = "Update Alonix"
+icon = "software-update-available"
+keywords = "system configuration update alonix packages"
+argv = ["kitty", "--hold", "/usr/bin/alonix-desktop-helper", "update-alonix"]
+requires = ["/usr/bin/alonix"]
+
+[actions.alonix_status]
+group = ["System"]
+label = "Alonix System Status"
+icon = "utilities-system-monitor"
+keywords = "alonix status zones overrides"
+argv = ["kitty", "--hold", "/usr/bin/alonix", "why", "kitty"]
+requires = ["/usr/bin/alonix"]
+
+[actions.system]
+group = ["System"]
+label = "Dusky System Menu"
+icon = "preferences-system"
+keywords = "system settings tools menus"
+argv = ["~/user_scripts/rofi/system_menu.sh"]
+
+[actions.display]
+group = ["System", "Appearance"]
+label = "Display and Appearance"
+icon = "preferences-desktop-display"
+keywords = "monitors theme scale animations shader"
+argv = ["~/user_scripts/rofi/system_menu.sh", "display"]
+
+[actions.network]
+group = ["System"]
+label = "Network and Wi-Fi"
+icon = "network-wireless"
+keywords = "wifi wireless ethernet vpn internet"
+argv = ["~/user_scripts/rofi/system_menu.sh", "network"]
+
+[actions.wallpaper]
+group = ["System", "Appearance"]
+label = "Change Wallpaper"
+icon = "preferences-desktop-wallpaper"
+keywords = "background wallpaper theme"
+argv = ["~/user_scripts/rofi/rofi_wallpaper_selctor.sh"]
+
+[actions.dark]
+group = ["System", "Appearance"]
+label = "Switch to Dark Mode"
+icon = "weather-clear-night"
+keywords = "theme dark appearance"
+argv = ["~/user_scripts/theme_matugen/theme_ctl.sh", "set", "--mode", "dark"]
+
+[actions.light]
+group = ["System", "Appearance"]
+label = "Switch to Light Mode"
+icon = "weather-clear"
+keywords = "theme light appearance"
+argv = ["~/user_scripts/theme_matugen/theme_ctl.sh", "set", "--mode", "light"]
+
+[actions.screenshot]
+group = ["Tools"]
+label = "Take a Screenshot"
+icon = "applets-screenshooter"
+keywords = "capture screen snip OCR"
+argv = ["~/user_scripts/rofi/dusky_rofi_screenshot.sh"]
+
+[actions.calculator]
+group = ["Tools"]
+label = "Calculator"
+icon = "accessories-calculator"
+keywords = "math calculate"
+argv = ["~/user_scripts/rofi/calculator.sh"]
+
+[actions.webapp]
+group = ["Tools", "Web Apps"]
+label = "Create a Web App"
+icon = "web-browser"
+keywords = "website shortcut install"
+argv = ["~/.local/bin/dusky_webapp", "--install"]
+
+[actions.remove_webapp]
+group = ["Tools", "Web Apps"]
+label = "Remove a Web App"
+icon = "edit-delete"
+keywords = "website shortcut uninstall"
+argv = ["~/.local/bin/dusky_webapp", "--remove"]
+
+[actions.dusky_center]
+group = ["System"]
+label = "Dusky Center"
+icon = "preferences-system"
+keywords = "control center settings config gui rust"
+argv = ["~/.local/bin/dusky_center"]
+
+[actions.dusky_tray]
+group = ["System"]
+label = "Dusky Tray (Quick Panel)"
+icon = "preferences-system"
+keywords = "quick panel volume brightness bluetooth power profile"
+argv = ["~/.local/bin/dusky_tray"]
+
+[actions.dusky_papers]
+group = ["System", "Appearance"]
+label = "Dusky Papers (Wallpapers)"
+icon = "preferences-desktop-wallpaper"
+keywords = "wallpaper background papers matugen"
+argv = ["~/.local/bin/dusky_papers"]
+
+[actions.dusky_gpu]
+group = ["System"]
+label = "Dusky GPU"
+icon = "video-display"
+keywords = "gpu rtx nvidia intel prime vfio windows"
+argv = ["~/.local/bin/dusky-gpu"]
+
+[actions.windows_in_dusky]
+group = ["System"]
+label = "Windows in Dusky"
+icon = "computer"
+keywords = "windows vm looking glass spice rtx passthrough"
+argv = ["~/.local/bin/windows-in-dusky"]
+
+[actions.glance]
+group = ["Tools"]
+label = "Dusky Glance HUD"
+icon = "utilities-system-monitor"
+keywords = "hud timer pomodoro alarm clock cpu ram network"
+argv = ["~/user_scripts/rofi/dusky_glance.sh"]
+
+[actions.clipboard]
+group = ["Tools"]
+label = "Clipboard History"
+icon = "edit-paste"
+keywords = "cliphist copy paste clipboard"
+argv = ["~/user_scripts/rofi/rofi_clipboard.sh"]
+
+[actions.notifications]
+group = ["Tools"]
+label = "Notification History"
+icon = "preferences-desktop-notification"
+keywords = "mako notifications alerts history"
+argv = ["~/user_scripts/rofi/rofi_mako.sh"]
+
+[actions.emoji]
+group = ["Tools"]
+label = "Emoji Picker"
+icon = "face-smile"
+keywords = "emoji unicode symbol"
+argv = ["~/user_scripts/rofi/emoji.sh"]
+
+[actions.powermenu]
+group = ["System"]
+label = "Power Menu"
+icon = "system-shutdown"
+keywords = "shutdown reboot suspend hibernate lock logout"
+argv = ["rofi", "-show", "power-menu", "-modi", "power-menu:~/user_scripts/rofi/powermenu.sh", "-no-fixed-num-lines", "-i"]
+
+[actions.shaders]
+group = ["System", "Appearance"]
+label = "Hyprland Shaders"
+icon = "preferences-desktop-effects"
+keywords = "shader hyprshade blue light retro grayscale"
+argv = ["~/user_scripts/rofi/shader_menu.sh"]
+
+[actions.animations]
+group = ["System", "Appearance"]
+label = "Hyprland Animations"
+icon = "preferences-desktop-effects"
+keywords = "animation preset hyprland motion"
+argv = ["~/user_scripts/rofi/hypr_anim.sh"]
+
+[actions.theme_presets]
+group = ["System", "Appearance"]
+label = "Matugen Theme Presets"
+icon = "preferences-desktop-theme"
+keywords = "color palette matugen theme preset"
+argv = ["~/user_scripts/rofi/rofi_theme.sh"]
+
+[actions.reboot]
+group = ["System", "Session"]
+label = "Reboot"
+icon = "system-reboot"
+keywords = "restart reboot system power"
+argv = ["~/user_scripts/wlogout/dusky_session.sh", "reboot"]
+
+[actions.soft_reboot]
+group = ["System", "Session"]
+label = "Soft Reboot"
+icon = "system-reboot"
+keywords = "soft reboot restart userspace"
+argv = ["~/user_scripts/wlogout/dusky_session.sh", "soft-reboot"]
+
+[actions.shutdown]
+group = ["System", "Session"]
+label = "Shutdown"
+icon = "system-shutdown"
+keywords = "power off halt shutdown turn off"
+argv = ["~/user_scripts/wlogout/dusky_session.sh", "poweroff"]
+
+[actions.suspend]
+group = ["System", "Session"]
+label = "Suspend"
+icon = "system-suspend"
+keywords = "sleep suspend"
+argv = ["systemctl", "suspend"]
+
+[actions.hibernate]
+group = ["System", "Session"]
+label = "Hibernate"
+icon = "system-suspend-hibernate"
+keywords = "hibernate freeze sleep disk"
+argv = ["systemctl", "hibernate"]
+
+[actions.lock]
+group = ["System", "Session"]
+label = "Lock Screen"
+icon = "system-lock-screen"
+keywords = "lock screen hyprlock secure"
+argv = ["hyprlock"]
+
+[actions.logout]
+group = ["System", "Session"]
+label = "Logout"
+icon = "system-log-out"
+keywords = "log out exit quit session"
+argv = ["~/user_scripts/wlogout/dusky_session.sh", "logout"]

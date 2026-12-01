@@ -1,0 +1,19 @@
+[Desktop Entry]
+Type=Application
+Name=Dusky Store
+Comment=Discover, install, and update software
+Exec=dusky-run dusky_store
+Icon=system-software-install
+Terminal=false
+Categories=System;Settings;PackageManager;
+Keywords=Install;Packages;Software;Arch;AUR;
+StartupNotify=true
+Actions=Installed;Updates;
+
+[Desktop Action Installed]
+Name=Installed Software
+Exec=dusky-run dusky_store --installed
+
+[Desktop Action Updates]
+Name=Software Updates
+Exec=dusky-run dusky_store --updates

@@ -1,0 +1,637 @@
+#!/usr/bin/python3
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import textwrap
+import tomllib
+import time
+
+HERE = Path(__file__).resolve().parent
+HOME = Path.home()
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config"))
+CATALOG = tomllib.loads((HERE / "catalog.toml").read_text())["apps"]
+MODES = {"f1": "Discover", "f2": "Installed", "f3": "Updates"}
+NO_RESULTS = ":no-results"
+SEARCH_UNAVAILABLE = ":search-unavailable"
+PARU_HEADER = re.compile(r"^([\w.+-]+/[\w@.+-]+)\s+\S+")
+ANSI = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def command(*args, success=(0,), timeout=15):
+    result = subprocess.run(args, capture_output=True, text=True, timeout=timeout, env=dict(os.environ, LC_ALL="C"))
+    if result.returncode not in success:
+        raise RuntimeError(result.stderr.strip() or f"{args[0]} exited with status {result.returncode}")
+    return result.stdout
+
+
+def plain(value):
+    return ANSI.sub(" ", value)
+
+
+def palette():
+    try:
+        theme = json.loads((CONFIG / "matugen/generated/dusky_tui.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(theme, dict):
+        return {}
+    return {key: color for key, color in theme.items()
+            if isinstance(color, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", color)}
+
+
+THEME = palette()
+
+
+def paint(text, color="", weight=""):
+    rgb = ";".join(str(int(color[index:index + 2], 16)) for index in (1, 3, 5)) if color else ""
+    style = ";".join(part for part in (weight, f"38;2;{rgb}" if rgb else "") if part)
+    return f"\033[{style}m{text}\033[0m" if style else text
+
+
+def colors(theme):
+    fields = {
+        "bg": "bg", "fg": "fg", "bg+": "card_hover", "fg+": "fg", "border": "border",
+        "preview-bg": "card_bg", "preview-border": "border", "input-border": "border",
+        "header-border": "border", "footer-border": "border",
+        "header": "fg_muted", "prompt": "accent", "pointer": "accent", "spinner": "accent",
+        "hl": "accent", "hl+": "accent", "info": "fg_muted", "label": "accent",
+        "ghost": "fg_muted", "footer": "fg_muted", "separator": "border",
+    }
+    return [f"{name}:{theme[key]}" for name, key in fields.items() if key in theme]
+
+
+INSTALLED_BADGE = paint("󰄬", THEME.get("profile_green") or THEME.get("success", ""), "1")
+UPDATE_BADGE = paint("󰚰", THEME.get("tertiary") or THEME.get("warning", ""), "1")
+AUR_BADGE = paint("AUR", THEME.get("tertiary", ""), "1")
+ARCH_BADGE = paint("Arch", THEME.get("secondary", ""))
+CATEGORY_ICONS = {
+    "internet": "󰖟", "web": "󰖟", "network": "󰛳",
+    "development": "󰨞", "programming": "󰨞", "dev": "󰨞",
+    "media": "󰎁", "audio": "󰕾", "video": "󰕧",
+    "games": "󰊴", "gaming": "󰊴",
+    "graphics": "󰏘", "design": "󰏘",
+    "office": "󰈙", "productivity": "󰈙",
+    "system": "󰍛", "utilities": "󰒓", "tools": "󰒓",
+    "security": "󰒃", "privacy": "󰒃",
+}
+
+
+def row(target, title, source, description, installed=False, update_label=""):
+    is_aur = target.startswith("aur/")
+    is_repo = not is_aur and "/" in target and target.count("/") == 1
+    name = target.rsplit("/", 1)[-1]
+    parts = []
+    if is_repo or is_aur:
+        if title != name:
+            parts.append(f"\033[2m{plain(name)}\033[0m")
+        parts.append(AUR_BADGE if is_aur else ARCH_BADGE)
+    if installed:
+        parts.append(INSTALLED_BADGE)
+    if update_label:
+        parts.append(f"{UPDATE_BADGE} {paint(plain(update_label), THEME.get('tertiary', ''), '')}")
+    display = f"{plain(title)}  {'  '.join(parts)}" if parts else plain(title)
+    return "\t".join((*map(plain, (target, title, source, description)), display))
+
+
+def package_name(target):
+    return target.rsplit("/", 1)[-1]
+
+
+def installed_names():
+    return set(command("pacman", "-Qq").splitlines())
+
+
+def category_for(target):
+    return CATALOG.get(package_name(target), {}).get("category")
+
+
+def repository_rows(installed):
+    raw = command("expac", "-S", "%r\t%n\t%d")
+    if not raw.strip():
+        raise RuntimeError("Repository metadata is empty. Open Updates to run the Arch updater.")
+    featured, other = {}, []
+    for line in raw.splitlines():
+        if line.count("\t") < 2:
+            continue
+        repo, name, desc = line.split("\t", 2)
+        meta = CATALOG.get(name, {})
+        title = meta.get("title", name)
+        source = f"Installed · {repo}" if name in installed else repo
+        item = row(f"{repo}/{name}", title, source, desc, name in installed)
+        if meta and name not in featured:
+            featured[name] = item
+        else:
+            other.append(item)
+    return [featured[name] for name in CATALOG if name in featured] + other
+
+
+def installed_rows(pending=None):
+    pending = pending or {}
+    explicit = set(command("pacman", "-Qqe", success=(0, 1)).splitlines())
+    updatable, current = [], []
+    for line in command("expac", "%n\t%v\t%d").splitlines():
+        if line.count("\t") < 2:
+            continue
+        name, version, desc = line.split("\t", 2)
+        if name in explicit or name in pending:
+            meta = CATALOG.get(name)
+            title = meta["title"] if meta else name
+            upd = pending.get(name)
+            if upd:
+                ver_change, is_aur = upd
+                target = f"aur/{name}" if is_aur else name
+                updatable.append(row(target, title, f"Update · {ver_change}", desc, update_label=ver_change))
+            else:
+                current.append(row(name, title, f"Installed · {version}", desc))
+    return updatable + current
+
+
+def paru_rows(query, installed, aur_only=False):
+    args = ["paru", "--color", "never", "--topdown", "-Ss"]
+    if aur_only:
+        args.append("--aur")
+    result = subprocess.run([*args, "--", *query.split()], capture_output=True, text=True,
+                            timeout=8, env=dict(os.environ, LC_ALL="C"))
+    rows = []
+    target, description = "", []
+    for line in result.stdout.splitlines():
+        if match := PARU_HEADER.match(line):
+            if target:
+                rows.append(package_row(target, " ".join(description), installed))
+            target, description = match[1], []
+        elif target and line[:1].isspace():
+            description.append(line.strip())
+    if target:
+        rows.append(package_row(target, " ".join(description), installed))
+    error = plain(result.stderr.strip())[:160]
+    if result.returncode not in (0, 1) and not error:
+        error = f"Paru exited with status {result.returncode}."
+    return rows, error
+
+
+def package_row(target, description, installed):
+    repo, name = target.split("/", 1)
+    source = "AUR" if repo == "aur" else repo
+    if name in installed:
+        source = f"Installed · {source}"
+    return row(target, CATALOG.get(name, {}).get("title", name), source, description, name in installed)
+
+
+def search_text(value):
+    return re.sub(r"[^\w]+|_", " ", value.casefold()).strip()
+
+
+def match_score(item, query, terms):
+    target, _title, _source, description, _display = item.split("\t", 4)
+    package = search_text(package_name(target))
+    text = search_text(description)
+    names = package.split()
+    named = sum(any(word.startswith(term) for word in names) for term in terms)
+    if package == query:
+        return 0, 0
+    # Package descriptions sometimes publish a short app name in parentheses.
+    if query in (search_text(alias) for alias in re.findall(r"\(([^()]+)\)", description)):
+        return 1, 0
+    if package.startswith(query + " "):
+        return 2, 0
+    if named == len(terms):
+        return 3, 0
+    words = text.split()
+    if all(any(word.startswith(term) for word in words + names) for term in terms):
+        return 4, -named
+    if " " not in query and len(query) >= 3 and query in package:
+        return 5, 0
+    return None
+
+
+def ranked_rows(rows, query, featured_only=False, related=()):
+    query = search_text(query)
+    if not query:
+        return [] if featured_only else rows
+    terms = query.split()
+    matches = {}
+    # Keep Paru's relative order when metadata matches are equally strong.
+    for item in related:
+        target = item.split("\t", 1)[0]
+        matches[target] = (match_score(item, query, terms) or (6, 0), item)
+    for item in rows:
+        target = item.split("\t", 1)[0]
+        if target not in matches and (score := match_score(item, query, terms)) is not None:
+            matches[target] = (score, item)
+    return [item for _, item in sorted(matches.values(), key=lambda match: match[0])]
+
+
+def search_rows(rows, query, scope):
+    matches = ranked_rows(rows, query, featured_only=scope == "featured")
+    return matches or ([row(NO_RESULTS, "No matches", "", "Try a shorter name or a different spelling.")]
+                       if query.strip() else [])
+
+
+def print_discover(rows, installed, query, order):
+    if len(query.strip()) < 3:
+        print("\n".join(search_rows(rows, query, "featured")))
+        return
+
+    time.sleep(.30)
+    try:
+        live, error = paru_rows(query, installed)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        live, error = [], str(exc)
+    matches = ranked_rows(rows, query, featured_only=True, related=live)
+    if live and order == "paru":
+        indexed = {item.split("\t", 1)[0]: item for item in live}
+        for item in matches:
+            indexed.setdefault(item.split("\t", 1)[0], item)
+        matches = indexed.values()
+    for item in matches:
+        print(item)
+    if error:
+        print(row(SEARCH_UNAVAILABLE, "Live search unavailable", "Paru",
+                  f"{error} Local matches are shown. Edit the query or press Ctrl+R to retry."))
+    elif not matches:
+        print(row(NO_RESULTS, "No matches in Arch or the AUR", "", "Try a shorter name or a different spelling."))
+
+
+def category_rows(rows):
+    counts = {}
+    for item in rows:
+        category = category_for(item.split("\t", 1)[0])
+        if category:
+            counts[category] = counts.get(category, 0) + 1
+    result = []
+    for category, count in counts.items():
+        glyph = "󰉋"
+        lowered = category.casefold()
+        for key, icon in CATEGORY_ICONS.items():
+            if key in lowered:
+                glyph = icon
+                break
+        result.append(row(category, f"{glyph}  {category}", "", f"· {count} apps"))
+    return result
+
+
+def picker(mode, rows, query, notice="", preview=True, switches=True, category="", installed=(),
+           order="relevance"):
+    actions = ["f1", "f2", "f3", "f4", "alt-a", "ctrl-r"] if switches else []
+    combined = switches and mode == "Discover" and not category
+    if combined:
+        actions.append("f5")
+    if switches and mode in ("Installed", "AUR"):
+        actions.append("alt-o" if mode == "Installed" else "alt-p")
+    theme = THEME or palette()
+    accent = theme.get("accent", "")
+    tertiary = theme.get("tertiary", "")
+    tabs = [("F1", "󰣇", "Discover"), ("F2", "󰏖", "Installed"), ("F3", "󰚰", "Updates"), ("F4", "󰉋", "Browse")]
+    active = "Browse" if category else mode
+    navigation = "   ".join(
+        paint(f"▸ {glyph} {key} {name}", accent, "1") if active == name else f"\033[2m{glyph} {key} {name}\033[0m"
+        for key, glyph, name in tabs
+    )
+    if mode == "AUR":
+        navigation += "   " + paint("▸ 󰣇 AUR", tertiary or accent, "1")
+    header = navigation if switches else paint(f"▸ {mode}", accent, "1")
+    if category:
+        header += "\n" + paint(f"󰉋  {category}", accent, "1")
+    if notice:
+        header += "\n" + notice
+    ghost = {"Discover": "Search Arch and AUR packages…", "Installed": "Find an installed package…",
+             "Updates": "Filter updates…", "AUR": "Filter AUR results…"}.get(mode, "Filter choices…")
+    if category:
+        ghost = f"Search {category.lower()}…"
+    shortcuts = {
+        "Discover": "Enter Actions  ·  Alt+A AUR only",
+        "Installed": "Enter Actions  ·  Alt+O Open app",
+        "Updates": "Enter Select  ·  Ctrl+R Check updates",
+        "AUR": "Enter Actions  ·  Alt+P Review  ·  Alt+A Search",
+    }.get(mode, "Enter Select") if switches else "Enter Select"
+    if preview:
+        shortcuts += "  ·  Alt+V Preview"
+    if combined:
+        shortcuts += f"\nF5 {order.title()} order"
+    footer = shortcuts + ("  ·  Esc Close" if switches and not category and mode != "AUR" else "  ·  Esc Back")
+    args = [
+        "fzf", "--layout=reverse", "--ansi", "--margin=0,1", "--padding=1,2", "--header-first",
+        "--border=rounded", "--border-label= 󰏖 Dusky Store ", "--input-border=rounded",
+        "--header-border=bottom", "--footer-border=top",
+        f"--ghost={ghost}", "--prompt=󰍉  ", "--no-multi", "--delimiter=\t",
+        "--with-nth=5" if preview else "--with-nth=2,4",
+        "--pointer=▌", "--ellipsis=…", "--info=inline-right", "--cycle", "--ignore-case",
+        "--print-query", f"--query={query}", f"--header={header}", f"--footer={footer}",
+    ]
+    if actions:
+        args.extend(["--expect", ",".join(actions)])
+    scheme = colors(theme)
+    if scheme:
+        args.extend(["--color", ",".join(scheme)])
+    if preview:
+        args.extend(["--preview", f"{shlex.quote(str(HERE / 'store'))} --preview {{1}} {{2}} {{3}} {{4}}",
+                     "--preview-window=right,42%,wrap,border-rounded,<86(down,38%,border-rounded)",
+                     "--bind=alt-v:toggle-preview"])
+    env = dict(os.environ, FZF_DEFAULT_OPTS="", FZF_DEFAULT_OPTS_FILE="")
+    if switches and mode in ("Discover", "Installed", "AUR"):
+        with tempfile.TemporaryDirectory(prefix="dusky-store-") as temp_dir:
+            index = Path(temp_dir) / "packages.tsv"
+            index.write_text("\n".join(rows))
+            scope = "category" if category else "featured" if combined else "all"
+            search = f"{shlex.quote(str(HERE / 'store'))} --search-index {shlex.quote(str(index))} {scope}"
+            if combined:
+                state = Path(temp_dir) / "installed"
+                state.write_text("\n".join(sorted(installed)))
+                search += f" {shlex.quote(str(state))} {order}"
+            reload_action = "reload-sync" if combined else "reload"
+            args.extend(["--disabled", "--no-sort", "--bind", f"change:{reload_action}:{search} {{q}}"])
+            if combined and len(query.strip()) >= 3:
+                args.extend(["--bind", f"start:reload-sync:{search} {{q}}"])
+            result = subprocess.run(args, input="\n".join(search_rows(rows, query, scope)), text=True,
+                                    stdout=subprocess.PIPE, env=env)
+    else:
+        result = subprocess.run(args, input="\n".join(rows), text=True, stdout=subprocess.PIPE, env=env)
+    if result.returncode not in (0, 1):
+        return None
+    lines = result.stdout.splitlines()
+    if not lines:
+        return None
+    key = lines[1] if actions and len(lines) > 1 else ""
+    selection = lines[2 if actions else 1].split("\t", 1)[0] if len(lines) > (2 if actions else 1) else ""
+    return lines[0], key, selection
+
+
+def preview(target, title, source, description):
+    if not target:
+        return
+    theme = THEME or palette()
+    accent = theme.get("accent", "")
+    muted = theme.get("fg_muted", "")
+    border = theme.get("border", "")
+    success = theme.get("profile_green") or theme.get("success", "")
+    tertiary = theme.get("tertiary", "")
+    width = max(12, int(os.environ.get("FZF_PREVIEW_COLUMNS", "60")) - 4)
+    print("\n" + paint(textwrap.fill(title, width=width, initial_indent="  ", subsequent_indent="  "), accent, "1"))
+    if target in (SEARCH_UNAVAILABLE, NO_RESULTS, "arch", "dusky"):
+        print("\n" + textwrap.fill(description.lstrip("· "), width=width, initial_indent="  ", subsequent_indent="  "))
+        return
+    badge = paint("AUR", tertiary, "1") if target.startswith("aur/") else paint("Repo", theme.get("secondary", ""))
+    meta_line = f"  {paint(target, muted)}  ·  {badge}"
+    if source.startswith("Installed"):
+        meta_line += f"  ·  {paint('󰄬 Installed', success, '1')}"
+    print(meta_line)
+    print(paint("  " + "─" * min(width, 44), border))
+    print("\n" + textwrap.fill(description, width=width, initial_indent="  ", subsequent_indent="  ") + "\n")
+    if target.startswith("aur/"):
+        print(paint(textwrap.fill("Community build · Review PKGBUILD in Actions",
+                                  width=width, initial_indent="  ", subsequent_indent="  "), muted))
+        return
+    args = ("pacman", "-Si" if "/" in target else "-Qi", "--", target)
+    try:
+        details = command(*args, timeout=4)
+    except (RuntimeError, subprocess.TimeoutExpired):
+        return
+    for line in details.splitlines():
+        field, _, value = line.partition(":")
+        name = field.strip()
+        if name in {"Version", "Download Size", "Installed Size"}:
+            print(f"  {paint(f'{name:<16}', muted)} {value.strip()}")
+
+
+def launchers(name):
+    try:
+        paths = command("pacman", "-Qlq", "--", name).splitlines()
+    except RuntimeError:
+        return []
+    apps = []
+    for path in paths:
+        if "/share/applications/" not in path or not path.endswith(".desktop"):
+            continue
+        try:
+            entry = Path(path).read_text(errors="replace")
+        except OSError:
+            continue
+        if "\nNoDisplay=true" not in entry and "\nHidden=true" not in entry:
+            apps.append(path)
+    return apps
+
+
+def open_app(name):
+    apps = launchers(name)
+    if len(apps) == 1:
+        path = apps[0]
+    elif len(apps) > 1:
+        choice = picker("Open application", [row(path, Path(path).stem, "", "") for path in apps],
+                        "", preview=False, switches=False)
+        path = choice[2] if choice else ""
+    else:
+        return "No desktop launcher found for this package."
+    if path:
+        subprocess.Popen(["dusky-run", "--", "gio", "launch", path], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return f"Opening {Path(path).stem}…"
+    return ""
+
+
+def transact(action, target=""):
+    result = subprocess.run([str(HERE / "helper"), action, target])
+    input("\nPress Enter to return to Dusky Store.")
+    return result.returncode == 0
+
+
+def fetch_pending_updates():
+    pending = {}
+    errors = []
+    try:
+        for line in command("checkupdates", "--nocolor", success=(0, 2), timeout=45).splitlines():
+            parts = line.split()
+            if len(parts) >= 4 and parts[2] == "->":
+                pending[parts[0]] = (f"{parts[1]} -> {parts[3]}", False)
+    except (RuntimeError, subprocess.TimeoutExpired) as error:
+        errors.append(plain(str(error))[:80])
+    try:
+        for line in command("paru", "-Qua", "--nocolor", success=(0, 1), timeout=25).splitlines():
+            parts = line.split()
+            if len(parts) >= 4 and parts[2] == "->":
+                pending[parts[0]] = (f"{parts[1]} -> {parts[3]}", True)
+    except (RuntimeError, subprocess.TimeoutExpired) as error:
+        errors.append(plain(str(error))[:80])
+    return pending, "; ".join(errors)
+
+
+def choose_package(target, pending=None):
+    pending = pending or {}
+    name = package_name(target)
+    try:
+        installed = name in installed_names()
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+        return f"Could not check whether {name} is installed: {plain(str(error))[:120]}"
+    options = []
+    if installed:
+        upd = pending.get(name)
+        upd_desc = f"· Available: {upd[0]}" if upd else "· Sync system & upgrade package (-Syu)"
+        options.append(row("update", "󰚰  Update package…", "", upd_desc))
+        if launchers(name):
+            options.append(row("open", "󰏌  Open application", "", ""))
+        options.append(row("remove", "󰆴  Remove package…", "", "· Review the transaction before confirming"))
+    else:
+        options.append(row("install", "󰇚  Install package…", "", "· Review the transaction before confirming"))
+    if target.startswith("aur/"):
+        options.append(row("review", "󰖟  Review PKGBUILD", "", ""))
+    options.append(row("back", "󰌍  Back", "", ""))
+    title = CATALOG.get(name, {}).get("title", name)
+    source = "AUR community package" if target.startswith("aur/") else target
+    selected = picker(title, options, "", source, preview=False, switches=False)
+    action = selected[2] if selected else ""
+    if action == "open":
+        return open_app(name)
+    if action == "review":
+        subprocess.run(["dusky-run", "--", "xdg-open", f"https://aur.archlinux.org/packages/{name}"])
+    if action in ("install", "remove", "update"):
+        tx_target = name if action == "remove" else target
+        success = transact(action, tx_target)
+        if success and action == "install" and launchers(name):
+            after = picker("Installed", [row("open", "󰏌  Open application", "", ""), row("back", "󰌍  Back to Store", "", "")],
+                           "", f"{name} installed", preview=False, switches=False)
+            if after and after[2] == "open":
+                return open_app(name)
+        return f"{name}: {action} complete" if success else "Transaction failed or was cancelled."
+    return ""
+
+
+def updates_rows(pending, error=""):
+    count = len(pending)
+    all_label = f"󰚰  Update all packages ({count} pending)" if count else "󰚰  Run Arch & AUR updater"
+    rows = [
+        row("arch", all_label, "Arch and AUR", "· Review and apply a full system upgrade"),
+        row("dusky", "󰏖  Run Dusky updater", "Dusky", "· Update Dusky configuration and components"),
+    ]
+    for name in sorted(pending):
+        ver_change, is_aur = pending[name]
+        target = f"aur/{name}" if is_aur else name
+        title = CATALOG.get(name, {}).get("title", name)
+        rows.append(row(target, title, f"Update · {ver_change}", f"Pending update: {ver_change}", update_label=ver_change))
+    if error and not count:
+        hint = f"Update check unavailable: {error}"
+    elif count:
+        repo_n = sum(1 for _, is_aur in pending.values() if not is_aur)
+        aur_n = count - repo_n
+        hint = f"{count} pending updates ({repo_n} repo, {aur_n} AUR) · Enter package to update or update all"
+    else:
+        hint = "All repo and AUR packages are up to date · Ctrl+R to re-check"
+    return rows, hint
+
+
+def main():
+    if sys.argv[1:2] == ["--search-index"]:
+        index = Path(sys.argv[2])
+        rows = index.read_text().splitlines()
+        scope = sys.argv[3]
+        if scope == "featured":
+            print_discover(rows, set(Path(sys.argv[4]).read_text().splitlines()), sys.argv[6], sys.argv[5])
+        else:
+            for item in search_rows(rows, sys.argv[4], scope):
+                print(item)
+        return
+    if sys.argv[1:2] == ["--preview"]:
+        preview(*sys.argv[2:6])
+        return
+    if sys.argv[1:] == ["--check"]:
+        installed = installed_names()
+        print(f"{len(repository_rows(installed))} repository rows")
+        print(f"{len(installed_rows())} explicitly installed packages")
+        return
+    if not sys.stdin.isatty():
+        os.execvp("kitty", ["kitty", "--class", "dusky_store", "--title", "Dusky Store",
+                            "-e", str(HERE / "store"), *sys.argv[1:]])
+    args = sys.argv[1:]
+    mode = {"--installed": "Installed", "--updates": "Updates"}.get(args[0], "Discover") if args else "Discover"
+    query = " ".join(args[1:] if mode != "Discover" else args)
+    notice = ""
+    cache = {}
+    aur_query = ""
+    category = ""
+    order = "relevance"
+    previous_search = ("Discover", "", "")
+    installed = set()
+    while True:
+        try:
+            if "installed_names" not in cache:
+                cache["installed_names"] = installed_names()
+            installed = cache["installed_names"]
+            if mode in ("Installed", "Updates") and "pending" not in cache:
+                print("\nChecking repo & AUR updates…", flush=True)
+                cache["pending"] = fetch_pending_updates()
+            pending, pending_err = cache.get("pending", ({}, ""))
+            if mode not in cache and mode != "Updates":
+                if mode == "AUR":
+                    cache[mode], cache["aur_error"] = paru_rows(aur_query, installed, aur_only=True)
+                else:
+                    cache[mode] = repository_rows(installed) if mode == "Discover" else installed_rows(pending)
+            rows, hint = updates_rows(pending, pending_err) if mode == "Updates" else (cache[mode], "")
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
+            rows, hint = [], plain(str(error))[:120]
+        if mode == "Discover" and category:
+            rows = [item for item in rows if category_for(item.split("\t", 1)[0]) == category]
+        if mode == "AUR" and cache.get("aur_error"):
+            hint = f"AUR lookup: {cache['aur_error']}"
+        if mode == "AUR" and not hint:
+            hint = f"{len(rows)} results from AUR for {plain(aur_query)}" if rows else f"No AUR results for {plain(aur_query)}"
+        picked = picker(mode, rows, query, notice or hint, preview=True,
+                        category=category, installed=installed, order=order)
+        notice = ""
+        if picked is None:
+            if mode == "AUR":
+                mode, query, category = previous_search
+                continue
+            if mode == "Discover" and category:
+                query, category = "", ""
+                continue
+            return
+        query, key, target = picked
+        if key in MODES:
+            mode, query, category = MODES[key], "", ""
+        elif key == "f5":
+            order = "paru" if order == "relevance" else "relevance"
+        elif key == "f4":
+            if mode != "Discover":
+                try:
+                    if "Discover" not in cache:
+                        cache["Discover"] = repository_rows(installed)
+                except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+                    notice = plain(str(error))
+                    continue
+            categories = category_rows(cache.get("Discover", []))
+            selected = picker("Categories", categories, "", preview=False, switches=False)
+            if selected and selected[2]:
+                mode, query, category = "Discover", "", selected[2]
+        elif key == "ctrl-r":
+            cache.clear()
+        elif key == "alt-a":
+            query = (query or aur_query) if mode == "AUR" else query
+            if len(query.strip()) < 3:
+                notice = "Type at least 3 characters to search the AUR."
+            else:
+                if mode != "AUR":
+                    previous_search = (mode, query, category)
+                aur_query, mode = query.strip(), "AUR"
+                query, category = "", ""
+                cache.pop("AUR", None)
+                print(f"\nSearching AUR for {plain(aur_query)}…", flush=True)
+        elif key == "alt-o" and target and target != NO_RESULTS and mode == "Installed":
+            notice = open_app(target)
+        elif key == "alt-p" and target.startswith("aur/"):
+            subprocess.run(["dusky-run", "--", "xdg-open", f"https://aur.archlinux.org/packages/{target[4:]}"])
+        elif mode == "Updates" and target == "arch":
+            notice = "Arch update complete." if transact("upgrade") else "Update failed or was cancelled."
+            cache.clear()
+        elif mode == "Updates" and target == "dusky":
+            subprocess.run([str(HERE / "helper"), "update-dusky"])
+            cache.clear()
+        elif target and target not in (NO_RESULTS, SEARCH_UNAVAILABLE, "arch", "dusky"):
+            notice = choose_package(target, cache.get("pending", ({}, ""))[0])
+            cache.clear()
+
+
+if __name__ == "__main__":
+    main()

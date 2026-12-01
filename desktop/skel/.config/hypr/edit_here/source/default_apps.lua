@@ -1,0 +1,2 @@
+-- User overrides for default apps (loaded after source.default_apps).
+-- Leave empty to use Alonix defaults (kitty, thunar, rofi, zen-browser, mousepad).
