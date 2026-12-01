@@ -13,7 +13,7 @@ impl Clipboard {
     /// Safety: the display handle must remain valid for the lifetime of `Clipboard`.
     pub unsafe fn connect<W: HasDisplayHandle>(window: &W) -> Result<Self, Box<dyn Error>> {
         let RawDisplayHandle::Wayland(handle) = window.display_handle()?.as_raw() else {
-            return Err("Dusky Papers requires a Wayland display".into());
+            return Err("Alonix Papers requires a Wayland display".into());
         };
         Ok(Self {
             // The caller guarantees that the Wayland display outlives this clipboard.

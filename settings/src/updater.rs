@@ -92,12 +92,25 @@ pub fn apply_system_updates(paths: &AlonixPaths) -> io::Result<String> {
         ));
     }
 
-    // Re-render managed targets so system defaults + enabled packs + personal overrides stay coherent
+    // Invoke the newly upgraded /usr/bin/alonix binary if present so new sync/render logic runs.
+    if std::path::Path::new("/usr/bin/alonix").exists() {
+        let sync_status = Command::new("/usr/bin/alonix").arg("sync-system").status()?;
+        if !sync_status.success() {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "post-upgrade `alonix sync-system` failed",
+            ));
+        }
+        return Ok("System packages upgraded via pacman and newly installed Alonix synced release-owned files & re-rendered targets (preserving My Alonix overrides).".to_string());
+    }
+
+    // Fallback: in-process sync and render
     let mut state = ProfileState::load(&paths.profile_state_file())?;
+    let synced = crate::git_profile::sync_system_owned_files(paths, &mut state)?;
     for target in SUPPORTED_TARGETS {
         render_target(paths, &mut state, target)?;
     }
     state.save(&paths.profile_state_file())?;
 
-    Ok("System packages upgraded via pacman and Alonix targets re-rendered (preserving My Alonix overrides).".to_string())
+    Ok(format!("System packages upgraded via pacman, {synced} release-owned files synced, and Alonix targets re-rendered (preserving My Alonix overrides)."))
 }

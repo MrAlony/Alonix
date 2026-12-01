@@ -65,7 +65,7 @@
     // ===================================================================
     "custom/launcher": {
         "format": "󰌽",
-        "tooltip-format": "LMB: Dusky Center\nMMB: Dusky Tray\nRMB: Application Launcher",
+        "tooltip-format": "LMB: Alonix Center\nMMB: Alonix Tray\nRMB: Application Launcher",
         "on-click-right": "dusky-run rofi -show drun",
         "on-click-middle": "\"$HOME/.local/bin/dusky_tray\"",
         "on-click": "\"$HOME/.local/bin/dusky_center\""
@@ -167,7 +167,7 @@
         "return-type": "json",
         "format": "{}",
         "tooltip": true,
-        "on-click": "dusky-run kitty --class system_update.sh --hold -e ~/user_scripts/update_dusky/system_update.sh --all"
+        "on-click": "dusky-run kitty --class system_update.sh --hold -e alonix update --apply"
     },
 
     "privacy": {

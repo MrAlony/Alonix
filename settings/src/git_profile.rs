@@ -66,6 +66,91 @@ pub fn init_profile(paths: &AlonixPaths) -> io::Result<()> {
     Ok(())
 }
 
+/// Syncs release-owned Alonix files from `/usr/share/alonix/skel/` into `$HOME`
+/// for existing users during `alonix update --apply`, preserving `edit_here/` and
+/// `My Alonix` overrides. If a user modified a release-owned file directly, backs it up.
+pub fn sync_system_owned_files(paths: &AlonixPaths, state: &mut ProfileState) -> io::Result<usize> {
+    let skel_root = paths.system_dir.join("skel");
+    let home = match std::env::var_os("HOME").map(PathBuf::from) {
+        Some(h) => h,
+        None => return Ok(0),
+    };
+    let release_owned = [
+        ".config/hypr/hyprland.lua",
+        ".config/hypr/source",
+        ".config/dusky/dusky_config.toml",
+        ".config/waybar",
+        ".config/rofi",
+        ".config/kitty/kitty.conf",
+        "user_scripts",
+    ];
+    let mut updated = 0usize;
+    for rel in release_owned {
+        let src = skel_root.join(rel);
+        if !src.exists() {
+            continue;
+        }
+        let dst = home.join(rel);
+        updated += sync_entry(&src, &dst, rel, &home, state)?;
+    }
+    Ok(updated)
+}
+
+fn sync_entry(
+    src: &Path,
+    dst: &Path,
+    rel: &str,
+    home: &Path,
+    state: &mut ProfileState,
+) -> io::Result<usize> {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(src)?;
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if fs::symlink_metadata(dst).is_ok() {
+            let _ = fs::remove_file(dst);
+        }
+        std::os::unix::fs::symlink(target, dst)?;
+        return Ok(1);
+    }
+    if meta.is_dir() {
+        fs::create_dir_all(dst)?;
+        let mut count = 0;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let child_rel = format!("{rel}/{}", name.to_string_lossy());
+            count += sync_entry(&entry.path(), &dst.join(name), &child_rel, home, state)?;
+        }
+        return Ok(count);
+    }
+
+    let new_bytes = fs::read(src)?;
+    let new_hash = crate::adapters::fnv1a_hex(&new_bytes);
+    if dst.exists() {
+        if let Ok(cur_bytes) = fs::read(dst) {
+            let cur_hash = crate::adapters::fnv1a_hex(&cur_bytes);
+            if cur_hash == new_hash {
+                state.system_checksums.insert(rel.to_string(), new_hash);
+                return Ok(0);
+            }
+            if let Some(prev_hash) = state.system_checksums.get(rel) {
+                if prev_hash != &cur_hash {
+                    // User modified a release-owned file directly: back it up before updating.
+                    let backup = home.join(".local/state/alonix/backups").join(rel);
+                    let _ = atomic_write(&backup, &cur_bytes);
+                }
+            }
+        }
+    }
+    atomic_write(dst, &new_bytes)?;
+    fs::set_permissions(dst, meta.permissions())?;
+    state.system_checksums.insert(rel.to_string(), new_hash);
+    Ok(1)
+}
+
 fn seed_missing_dir(src: &Path, dst: &Path) -> io::Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {

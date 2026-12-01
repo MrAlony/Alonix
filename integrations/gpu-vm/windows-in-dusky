@@ -18,8 +18,8 @@ import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-TITLE = "Windows in Dusky"
-GPU_TITLE = "Dusky GPU"
+TITLE = "Windows in Alonix"
+GPU_TITLE = "Alonix GPU"
 DOMAIN = "4c4c4544-004e-3810-8048-b8c04f335433"
 VM = "win11-baremetal"
 PCI = Path("/sys/bus/pci/devices/0000:01:00.0")
@@ -1226,7 +1226,7 @@ def launch_gpu_app_interactive(mode, command, directory):
         add("edit", "Edit Command & Retry", "Change the executable or its arguments")
         add("retry", "Retry Launch", "Run the same command again")
         add("doctor", "Open Diagnostics", "Inspect the GPU drivers and recent logs")
-        add("back", "Back", "Return to Dusky GPU")
+        add("back", "Back", "Return to Alonix GPU")
         index = guarded_select("App Launch Failed", detail, [row for _, row in rows], markup=True, width=550)
         choice = rows[index][0] if index is not None else "back"
         if choice == "intel":
@@ -1356,7 +1356,7 @@ def gpu_menu():
 
 
 def gpu_action(action, state):
-    back = [rofi_row("󰌍", "Back", "Return to Dusky GPU", meta="back return")]
+    back = [rofi_row("󰌍", "Back", "Return to Alonix GPU", meta="back return")]
     if action == "status":
         apps = app_names(gpu_apps()) or "No visible Linux RTX apps"
         displays = ", ".join(rtx_connected_displays()) or "None"
@@ -1410,7 +1410,7 @@ def gpu_action(action, state):
         choices = [
             (rofi_row("󰖳", "Open Windows (Intel)", "Open Windows without RTX", meta="open intel looking glass"), "open-intel"),
             (rofi_row("󰆍", "Open Diagnostics", "Inspect why Linux cannot hand off the RTX", meta="doctor"), "doctor"),
-            (rofi_row("󰌍", "Back", "Return to Dusky GPU", meta="back cancel"), "back"),
+            (rofi_row("󰌍", "Back", "Return to Alonix GPU", meta="back cancel"), "back"),
         ]
         if RTX_UNAVAILABLE.exists() or probe(pcie_cmpltto_detected, False):
             choices.insert(0, (rofi_row("󰑐", "Recover RTX (Reboot)…", "Review a reboot for PCIe recovery"), "recover"))
@@ -1426,7 +1426,7 @@ def gpu_action(action, state):
         choices = [
             (rofi_row("󰐥", "Enable RTX & Continue", "Restore NVIDIA driver, then continue", meta="enable unpark continue"), "enable"),
             (rofi_row("󰖳", "Open Windows (Intel)", "Open Windows without RTX", meta="open intel looking glass"), "open-intel"),
-            (rofi_row("󰌍", "Back", "Return to Dusky GPU", meta="back cancel"), "back"),
+            (rofi_row("󰌍", "Back", "Return to Alonix GPU", meta="back cancel"), "back"),
         ]
         idx = select("󰐥  RTX Currently Disabled", "Enable the RTX for Linux before handing it to Windows.",
                      [row for row, _ in choices], markup=True)
@@ -1605,7 +1605,7 @@ exit 4
 
 def return_rtx():
     if RTX_PARKED.exists():
-        raise RequestError("Choose Enable RTX for Linux in Dusky GPU.")
+        raise RequestError("Choose Enable RTX for Linux in Alonix GPU.")
     if RTX_UNAVAILABLE.exists():
         raise RequestError("The RTX is unavailable after PCIe recovery failed.")
     if any(option.startswith("vfio-pci.ids=") for option in Path("/proc/cmdline").read_text().split()):
@@ -1621,7 +1621,7 @@ def return_rtx():
 
 def unpark_rtx():
     if not RTX_PARKED.exists():
-        raise RequestError("The RTX is not disabled in Dusky GPU.")
+        raise RequestError("The RTX is not disabled in Alonix GPU.")
     receipt = notify("Enabling RTX for Linux…", title=GPU_TITLE, icon="video-display")
     for function, device in enumerate((PCI, AUDIO)):
         if driver(device) == "vfio-pci":
@@ -1634,7 +1634,7 @@ def unpark_rtx():
 
 def park_rtx():
     if RTX_UNAVAILABLE.exists() or RTX_PARKED.exists():
-        raise RequestError("Check the RTX status in Dusky GPU before changing its driver.")
+        raise RequestError("Check the RTX status in Alonix GPU before changing its driver.")
     if domain_state() != "shut off" and live_rtx():
         raise RequestError("Shut down Windows before disabling the RTX.")
     if driver(PCI) != "nvidia" or driver(AUDIO) != "snd_hda_intel":
@@ -1647,7 +1647,7 @@ def park_rtx():
     receipt = notify("Disabling RTX…", title=GPU_TITLE, icon="video-display")
     run_power_hook("park", "begin")
     if not RTX_PARKED.exists():
-        raise RequestError("The installed Dusky RTX hook did not mark the GPU disabled.")
+        raise RequestError("The installed Alonix RTX hook did not mark the GPU disabled.")
     try:
         for function in (1, 0):
             checked(rtx_node("nodedev-detach", function, "--driver", "vfio"))
@@ -1666,7 +1666,7 @@ def park_rtx():
 
 def use_rtx():
     if RTX_PARKED.exists():
-        raise RequestError("Enable the RTX in Dusky GPU before giving it to Windows.")
+        raise RequestError("Enable the RTX in Alonix GPU before giving it to Windows.")
     if RTX_UNAVAILABLE.exists():
         raise RequestError("The RTX is unavailable after PCIe recovery failed.")
     if domain_state() != "running":

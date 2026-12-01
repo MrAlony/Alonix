@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Dusky Cooling: Instant Rofi quick menu for Dell Precision 7770 cooling, thermal profiles, and CPU boost."""
+"""Alonix Cooling: Instant Rofi quick menu for Dell Precision 7770 cooling, thermal profiles, and CPU boost."""
 
 import argparse
 import fcntl
@@ -11,7 +11,7 @@ import sys
 import time
 from pathlib import Path
 
-TITLE = "Dusky Cooling"
+TITLE = "Alonix Cooling"
 RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp"))
 ENV = {**os.environ, "LC_ALL": "C"}
 
@@ -88,7 +88,7 @@ def cooling_write(*args, authenticate=False):
     if authenticate:
         env = {**ENV, "SUDO_ASKPASS": str(Path(__file__).resolve()), "DUSKY_COOLING_ASKPASS": "1"}
         result = subprocess.run(
-            ("sudo", "-A", "-p", "Authorize Dusky Cooling", *args), capture_output=True,
+            ("sudo", "-A", "-p", "Authorize Alonix Cooling", *args), capture_output=True,
             text=True, errors="replace", env=env, timeout=180,
         )
     else:
@@ -101,7 +101,7 @@ def cooling_write(*args, authenticate=False):
 
 
 def cooling_askpass():
-    result = run("rofi", "-no-config", "-dmenu", "-password", "-format", "s", "-p", "Authorize Dusky Cooling",
+    result = run("rofi", "-no-config", "-dmenu", "-password", "-format", "s", "-p", "Authorize Alonix Cooling",
                  "-mesg", "Enter your Linux password to apply the selected setting.", input_text="", timeout=None)
     if result.returncode or not result.stdout:
         return 1
@@ -225,7 +225,7 @@ def apply_thermal_profile(mode, *, authenticate=False):
     if mode not in read_text(PP_CHOICES).split():
         raise RuntimeError(f"The firmware does not offer the {mode} profile.")
     content = (
-        "# Managed by Dusky Cooling: persist Dell Precision thermal profile across TLP changes/reboots.\n"
+        "# Managed by Alonix Cooling: persist Dell Precision thermal profile across TLP changes/reboots.\n"
         f'PLATFORM_PROFILE_ON_PRF="{mode}"\n'
         f'PLATFORM_PROFILE_ON_BAL="{mode}"\n'
         f'PLATFORM_PROFILE_ON_SAV="{mode}"\n'
@@ -321,7 +321,7 @@ def pick_epp(current_epp):
     for opt in avail:
         active = "  [Active]" if opt == current_epp else ""
         entries.append((rofi_row("󰓅", f"{opt}{active}", descs.get(opt, ""), meta=opt), opt))
-    entries.append((rofi_row("󰌍", "Back", "Return to Dusky Cooling", meta="back"), None))
+    entries.append((rofi_row("󰌍", "Back", "Return to Alonix Cooling", meta="back"), None))
     idx = select("󰓅  CPU Energy/Perf Preference",
                  f"<b>Current EPP:</b>  <span alpha='85%'>{html.escape(current_epp)}</span>",
                  [r for r, _ in entries], width=520)
@@ -342,7 +342,7 @@ def show_sensors_detail(t):
     )
     entries = [
         (rofi_row("󰑐", "Refresh", "Read live sensors again", meta="refresh"), "refresh"),
-        (rofi_row("󰌍", "Back", "Return to Dusky Cooling", meta="back"), "back"),
+        (rofi_row("󰌍", "Back", "Return to Alonix Cooling", meta="back"), "back"),
     ]
     idx = select("󰔏  Cooling Telemetry", msg, [r for r, _ in entries], width=560)
     return idx == 0
@@ -389,9 +389,9 @@ def apply_cooling_interactive(kind, value):
         if kind == "pp" and read_text(PP_CHOICES).strip():
             add("back", "Choose a Firmware Profile", "Return to the current list of firmware options")
         if kind == "tlp" and value != "auto" and supported:
-            add("auto", "Restore Automatic TLP", "Return power policy selection to Dusky's TLP helper")
+            add("auto", "Restore Automatic TLP", "Return power policy selection to Alonix's TLP helper")
         add("status", "View Live Cooling & Sensors", "Check actual readings and applied settings")
-        add("back", "Back", "Return to Dusky Cooling")
+        add("back", "Back", "Return to Alonix Cooling")
         idx = select("Cooling Setting Failed", html.escape(detail), [row for _, row in rows], max_lines=8)
         choice = rows[idx][0] if idx is not None else "back"
         if choice == "authorize":
@@ -489,7 +489,7 @@ def main():
 
 
 if __name__ == "__main__":
-    if os.environ.get("DUSKY_COOLING_ASKPASS") == "1" and sys.argv[1:] == ["Authorize Dusky Cooling"]:
+    if os.environ.get("DUSKY_COOLING_ASKPASS") == "1" and sys.argv[1:] == ["Authorize Alonix Cooling"]:
         sys.exit(cooling_askpass())
     try:
         main()

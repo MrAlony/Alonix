@@ -677,7 +677,7 @@ hl.window_rule({
     name = "dusky_downloader_main",
     match = {
         class = "^(dusky-downloader)$",
-        title = "^(Dusky Downloader)$"
+        title = "^(Dusky Downloader|Alonix Downloader)$"
     },
     float = true,
     size = {920, 700},

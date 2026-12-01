@@ -827,7 +827,7 @@ main() {
         get_current_state
         last_main=$(read_memory "main_menu")
 
-        run_menu choice "Dusky Theme Manager" false "$last_main" "${main_opts[@]}" || exit 0
+        run_menu choice "Alonix Theme Manager" false "$last_main" "${main_opts[@]}" || exit 0
 
         [[ -n "$choice" && "$choice" != "  Exit" ]] && write_memory "main_menu" "$choice"
 

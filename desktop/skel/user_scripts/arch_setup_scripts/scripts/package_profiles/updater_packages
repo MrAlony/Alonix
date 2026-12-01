@@ -1,0 +1,27 @@
+# Updater Packages Profile (Extracted from misc_extra/pacman_packages.sh)
+wl-clip-persist
+catfish
+gnome-keyring
+meld
+xreader
+imagemagick
+kio-admin
+mousepad
+mako
+python-evdev
+python-pyudev
+python-textual
+python-pillow
+python-opengl
+papirus-icon-theme
+ttf-dejavu
+ufw
+wayvnc
+waybar
+rnnoise
+pamixer
+rtkit
+archlinux-xdg-menu
+
+# CPU-native builds for Dusky Rust apps; rust supplies cargo and rustc.
+rust

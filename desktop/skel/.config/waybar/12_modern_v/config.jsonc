@@ -176,7 +176,7 @@
         "return-type": "json",
         "format": "{}",
         "tooltip": true,
-        "on-click": "dusky-run kitty --class system_update.sh --hold -e ~/user_scripts/update_dusky/system_update.sh --all"
+        "on-click": "dusky-run kitty --class system_update.sh --hold -e alonix update --apply"
     },
 
     "pulseaudio": {
@@ -190,7 +190,7 @@
         "on-scroll-up": "pactl set-sink-volume @DEFAULT_SINK@ +5%",
         "on-scroll-down": "pactl set-sink-volume @DEFAULT_SINK@ -5%",
         "format-icons": ["󰖁", "", ""],
-        "tooltip-format": "Volume: {volume}%\nLMB: pavucontrol\nRMB: Dusky Tray\nMMB: Mute"
+        "tooltip-format": "Volume: {volume}%\nLMB: pavucontrol\nRMB: Alonix Tray\nMMB: Mute"
     },
 
     "backlight": {
@@ -243,7 +243,7 @@
         "align": 0.5,
         "format": "",
         "tooltip": true,
-        "tooltip-format": "Power Menu\nLMB: Power Menu\nRMB: Dusky Center",
+        "tooltip-format": "Power Menu\nLMB: Power Menu\nRMB: Alonix Center",
         "on-click": "dusky-run ~/user_scripts/wlogout/wlogout_scale.sh",
         "on-click-right": "\"$HOME/.local/bin/dusky_center\""
     },

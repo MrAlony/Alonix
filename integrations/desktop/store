@@ -316,7 +316,7 @@ def picker(mode, rows, query, notice="", preview=True, switches=True, category="
     footer = shortcuts + ("  ·  Esc Close" if switches and not category and mode != "AUR" else "  ·  Esc Back")
     args = [
         "fzf", "--layout=reverse", "--ansi", "--margin=0,1", "--padding=1,2", "--header-first",
-        "--border=rounded", "--border-label= 󰏖 Dusky Store ", "--input-border=rounded",
+        "--border=rounded", "--border-label= 󰏖 Alonix Store ", "--input-border=rounded",
         "--header-border=bottom", "--footer-border=top",
         f"--ghost={ghost}", "--prompt=󰍉  ", "--no-multi", "--delimiter=\t",
         "--with-nth=5" if preview else "--with-nth=2,4",
@@ -372,7 +372,7 @@ def preview(target, title, source, description):
     tertiary = theme.get("tertiary", "")
     width = max(12, int(os.environ.get("FZF_PREVIEW_COLUMNS", "60")) - 4)
     print("\n" + paint(textwrap.fill(title, width=width, initial_indent="  ", subsequent_indent="  "), accent, "1"))
-    if target in (SEARCH_UNAVAILABLE, NO_RESULTS, "arch", "dusky"):
+    if target in (SEARCH_UNAVAILABLE, NO_RESULTS, "arch", "alonix"):
         print("\n" + textwrap.fill(description.lstrip("· "), width=width, initial_indent="  ", subsequent_indent="  "))
         return
     badge = paint("AUR", tertiary, "1") if target.startswith("aur/") else paint("Repo", theme.get("secondary", ""))
@@ -435,7 +435,7 @@ def open_app(name):
 
 def transact(action, target=""):
     result = subprocess.run([str(HERE / "helper"), action, target])
-    input("\nPress Enter to return to Dusky Store.")
+    input("\nPress Enter to return to Alonix Store.")
     return result.returncode == 0
 
 
@@ -504,7 +504,7 @@ def updates_rows(pending, error=""):
     all_label = f"󰚰  Update all packages ({count} pending)" if count else "󰚰  Run Arch & AUR updater"
     rows = [
         row("arch", all_label, "Arch and AUR", "· Review and apply a full system upgrade"),
-        row("dusky", "󰏖  Run Dusky updater", "Dusky", "· Update Dusky configuration and components"),
+        row("alonix", "󰏖  Run Alonix updater", "Alonix", "· Update Alonix configuration and components"),
     ]
     for name in sorted(pending):
         ver_change, is_aur = pending[name]
@@ -542,7 +542,7 @@ def main():
         print(f"{len(installed_rows())} explicitly installed packages")
         return
     if not sys.stdin.isatty():
-        os.execvp("kitty", ["kitty", "--class", "dusky_store", "--title", "Dusky Store",
+        os.execvp("kitty", ["kitty", "--class", "dusky_store", "--title", "Alonix Store",
                             "-e", str(HERE / "store"), *sys.argv[1:]])
     args = sys.argv[1:]
     mode = {"--installed": "Installed", "--updates": "Updates"}.get(args[0], "Discover") if args else "Discover"
@@ -625,10 +625,10 @@ def main():
         elif mode == "Updates" and target == "arch":
             notice = "Arch update complete." if transact("upgrade") else "Update failed or was cancelled."
             cache.clear()
-        elif mode == "Updates" and target == "dusky":
-            subprocess.run([str(HERE / "helper"), "update-dusky"])
+        elif mode == "Updates" and target == "alonix":
+            subprocess.run([str(HERE / "helper"), "update-alonix"])
             cache.clear()
-        elif target and target not in (NO_RESULTS, SEARCH_UNAVAILABLE, "arch", "dusky"):
+        elif target and target not in (NO_RESULTS, SEARCH_UNAVAILABLE, "arch", "alonix"):
             notice = choose_package(target, cache.get("pending", ({}, ""))[0])
             cache.clear()
 

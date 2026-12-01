@@ -40,7 +40,7 @@ declare -Ar ACTION_MAP=(
     ["Copy"]="copy"
     ["Save"]="save"
     ["Copy & Save"]="copysave"
-    ["Annotate (Dusky Snap)"]="edit"
+    ["Annotate (Alonix Snap)"]="edit"
 )
 
 declare -ar TARGET_KEYS=(
@@ -54,7 +54,7 @@ declare -ar ACTION_KEYS=(
     "Copy"
     "Save"
     "Copy & Save"
-    "Annotate (Dusky Snap)"
+    "Annotate (Alonix Snap)"
 )
 
 # --- Helper Functions ---

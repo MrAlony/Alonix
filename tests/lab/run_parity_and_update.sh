@@ -136,14 +136,17 @@ pgrep -a Hyprland
 pgrep -a waybar
 pgrep -a awww-daemon
 awww query
-hyprctl binds -j | grep -q "Alonix Spotlight"
-hyprctl binds -j | grep -q "Alonix Control Center"
-hyprctl binds -j | grep -q "Windows in Dusky"
-
-# Open Spotlight via real Hyprland shortcut dispatch
-hyprctl dispatch exec "alonix-run /usr/bin/alonix-spotlight"
-sleep 2
+hyprctl binds -j | python -c '
+import json,sys
+bindings=json.load(sys.stdin)
+for mask,key,name in [(64,"space","Alonix Spotlight"),(72,"space","Alonix Control Center"),(65,"w","Windows in Alonix"),(64,"q","Launch Terminal"),(64,"d","Smart Float")]:
+    matches=[b["description"] for b in bindings if b["modmask"]==mask and b["key"].lower()==key and not b["release"] and not b["submap"]]
+    if matches != [name]:
+        raise SystemExit(f"{mask}+{key}: expected {name}, got {matches}")
+'
 EOF
+virsh send-key "$DOMAIN" KEY_LEFTMETA KEY_SPACE
+ssh_user 'for i in {1..30}; do pgrep -xf "rofi .* -show spotlight .*" >/dev/null && exit 0; sleep 0.2; done; exit 1'
 virsh screenshot "$DOMAIN" "${SHOT_DIR}/02_spotlight.png"
 
 # Dismiss spotlight and open Kitty + Store

@@ -1,0 +1,11 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = alonix-core
+Target = filesystem
+
+[Action]
+Description = Updating /etc/os-release to Alonix Linux...
+When = PostTransaction
+Exec = /usr/bin/install -Dm644 /usr/share/alonix/os-release /etc/os-release

@@ -47,7 +47,7 @@ impl iced_futures::Executor for BackgroundExecutor {
 }
 
 fn print_help() {
-    println!("Dusky Tray (Rust)");
+    println!("Alonix Tray (Rust)");
     println!("Usage: dusky_tray [OPTIONS]\n");
     println!("Options:");
     println!("  --version, -v   Show version and exit");
@@ -315,7 +315,7 @@ fn main() -> Result<(), iced_winit::Error> {
         Ok(Some(g)) => g,
         Ok(None) => return Ok(()),
         Err(error) => {
-            eprintln!("Could not start Dusky Tray: {error}");
+            eprintln!("Could not start Alonix Tray: {error}");
             std::process::exit(1);
         }
     };
@@ -396,7 +396,7 @@ impl iced_winit::program::Program for TrayProgram {
     }
 
     fn title(&self, _: &TrayApp, _: iced_core::window::Id) -> String {
-        "Dusky Tray".into()
+        "Alonix Tray".into()
     }
 
     fn subscription(&self, state: &TrayApp) -> iced_futures::Subscription<ui::Message> {

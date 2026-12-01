@@ -41,7 +41,7 @@ impl iced_futures::Executor for BackgroundExecutor {
 }
 
 fn print_help() {
-    println!("Dusky Papers");
+    println!("Alonix Papers");
     println!("Usage: dusky_papers [OPTIONS]\n");
     println!("Options:");
     println!("  --next-fav       Cycle to next favorite wallpaper and exit");
@@ -493,7 +493,7 @@ fn main() -> iced_exwlshell::Result {
         // The existing overlay already covers its monitor, across workspaces.
         Ok(None) => return Ok(()),
         Err(error) => {
-            eprintln!("Could not start Dusky Papers: {error}");
+            eprintln!("Could not start Alonix Papers: {error}");
             std::process::exit(1);
         }
     };

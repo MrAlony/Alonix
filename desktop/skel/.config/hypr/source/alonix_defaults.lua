@@ -20,10 +20,10 @@ hl.bind("SUPER + R", hl.dsp.exec_cmd("alonix-run " .. textEditor), { description
 hl.unbind("SUPER + SPACE")
 hl.bind("SUPER + SPACE", hl.dsp.exec_cmd("alonix-run /usr/bin/alonix-spotlight"), { description = "Alonix Spotlight" })
 
-hl.bind("SUPER + ALT + SPACE", hl.dsp.exec_cmd("pkill -x rofi; alonix-run /usr/bin/dusky_center"), { description = "Alonix Control Center" })
+hl.bind("SUPER + ALT + SPACE", hl.dsp.exec_cmd("pkill -x rofi; alonix-run /usr/bin/alonix-center"), { description = "Alonix Control Center" })
 
 -- Windows in Dusky / Alonix GPU-VM companion
-hl.bind("SUPER + SHIFT + W", hl.dsp.exec_cmd("alonix-run /usr/bin/windows-in-dusky"), { description = "Windows in Dusky" })
+hl.bind("SUPER + SHIFT + W", hl.dsp.exec_cmd("alonix-run /usr/bin/windows-in-dusky"), { description = "Windows in Alonix" })
 
 -- Fullscreen behavior (browser tab-bar preservation for helium)
 hl.unbind("SUPER + A")

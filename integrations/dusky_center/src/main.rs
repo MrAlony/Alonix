@@ -125,7 +125,7 @@ where
 }
 
 fn print_help() {
-    println!("Dusky Center (Rust)");
+    println!("Alonix Center (Rust)");
     println!("Usage: dusky_center [OPTIONS]\n");
     println!("Options:");
     println!("  --version, -v        Show version and exit");
@@ -214,7 +214,7 @@ fn main() -> iced::Result {
         Ok(Some(g)) => g,
         Ok(None) => return Ok(()),
         Err(error) => {
-            eprintln!("Could not start Dusky Center: {error}");
+            eprintln!("Could not start Alonix Center: {error}");
             std::process::exit(1);
         }
     };
@@ -272,7 +272,7 @@ fn main() -> iced::Result {
         CenterApp::update,
         CenterApp::view,
     )
-    .title("Dusky Center")
+    .title("Alonix Center")
     .window(window_settings)
     .executor::<BackgroundExecutor>()
     .default_font(iced_core::Font::with_name(fonts::DEFAULT_FAMILY))

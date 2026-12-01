@@ -69,15 +69,11 @@ type = "reload"
 [[pages.layout.items]]
 type = "grid_card"
 [pages.layout.items.properties]
-title = "Dusky"
+title = "Alonix"
 icon = "software-update-available-symbolic"
-badge_file = "~/.config/dusky/settings/dusky_update_behind_commit"
-button_text_file = "~/.config/dusky/settings/dusky_update_behind_commit"
-button_text_map = { "0" = "Updated", "default" = "Available" }
-style_map = { "0" = "default", "default" = "suggested" }
 [pages.layout.items.on_press]
 type = "argv"
-argv = ["dusky-run", "kitty", "--class", "update_dusky.py", "--title", "Dusky Updater", "--hold", "$HOME/user_scripts/update_dusky/python/update_dusky_supervisor.py"]
+argv = ["dusky-run", "kitty", "--class", "update_dusky.py", "--title", "Alonix Updater", "--hold", "alonix", "update", "--apply"]
 
 [[pages.layout.items]]
 type = "grid_card"
@@ -244,7 +240,7 @@ terminal = false
 [[pages.layout.items]]
 type = "grid_card"
 [pages.layout.items.properties]
-title = "About Dusky"
+title = "About Alonix"
 icon = "help-about-symbolic"
 [pages.layout.items.on_press]
 type = "redirect"
@@ -253,7 +249,7 @@ page = "about_dusky"
 [[pages.layout]]
 type = "section"
 [pages.layout.properties]
-title = "Reset Dusky (takes 5 minutes)"
+title = "Reset Alonix (takes 5 minutes)"
 icon = ""
 description = ""
 
@@ -293,7 +289,7 @@ description = "Manage filesystem snapshots"
 [[pages.layout.items]]
 type = "button"
 [pages.layout.items.properties]
-title = "Dusky System Snapshots"
+title = "Alonix System Snapshots"
 button_text = "Open"
 description = "Manage Btrfs snapshots and restores"
 icon = "document-revert-symbolic"
@@ -306,7 +302,7 @@ command = "kitty --class dusky_snapshot_manager.py --hold sudo python3 \"$HOME/u
 [[pages.layout]]
 type = "section"
 [pages.layout.properties]
-title = "Dusky Updates"
+title = "Alonix Updates"
 icon = ""
 description = ""
 
@@ -325,17 +321,13 @@ title = "System Updates"
 [[pages.layout.items.layout.items]]
 type = "button"
 [pages.layout.items.layout.items.properties]
-title = "Dusky Updater"
-button_text = "Unknown"
-description = "Update Dusky specific configuration files"
+title = "Alonix Updater"
+button_text = "Update"
+description = "Update packages from the configured Arch and Alonix repositories"
 icon = "software-update-available-symbolic"
-badge_file = "~/.config/dusky/settings/dusky_update_behind_commit"
-button_text_file = "~/.config/dusky/settings/dusky_update_behind_commit"
-button_text_map = { "0" = "Updated", "default" = "Available" }
-style_map = { "0" = "normal", "default" = "suggested" }
 [pages.layout.items.layout.items.on_press]
 type = "argv"
-argv = ["dusky-run", "kitty", "--class", "update_dusky.py", "--title", "Dusky Updater", "--hold", "$HOME/user_scripts/update_dusky/python/update_dusky_supervisor.py"]
+argv = ["dusky-run", "kitty", "--class", "update_dusky.py", "--title", "Alonix Updater", "--hold", "alonix", "update", "--apply"]
 
 [[pages.layout.items.layout.items]]
 type = "button"
@@ -441,9 +433,9 @@ button_text = "Clear"
 type = "exec"
 command = '''
 if output=$(faillock --user "$(id -un)" --reset 2>&1); then
-    notify-send --app-name='Dusky Center' 'Login Lockout Cleared' 'You can retry your password.'
+    notify-send --app-name='Alonix Center' 'Login Lockout Cleared' 'You can retry your password.'
 else
-    notify-send --app-name='Dusky Center' --urgency=critical 'Could Not Clear Login Lockout' "$output"
+    notify-send --app-name='Alonix Center' --urgency=critical 'Could Not Clear Login Lockout' "$output"
     exit 1
 fi
 '''
@@ -625,14 +617,14 @@ command = "kitty --class dusky_tui --title \"Systemd-Boot Kernel Manager\" --hol
 [[pages.layout.items]]
 type = "button"
 [pages.layout.items.properties]
-title = "Dusky Kernel Compiler"
+title = "Alonix Kernel Compiler"
 button_text = "Compiler"
 description = "Profile-driven Linux kernel compiler and installer"
 icon = "system-software-install-symbolic"
 style = "suggested"
 [pages.layout.items.on_press]
 type = "exec"
-command = "kitty --class dusky_kernel_compile --title \"Dusky Kernel Compiler\" --hold python3 $HOME/user_scripts/kernel/dusky_kernel_compiler/dusky_kernal_compile.py"
+command = "kitty --class dusky_kernel_compile --title \"Alonix Kernel Compiler\" --hold python3 $HOME/user_scripts/kernel/dusky_kernel_compiler/dusky_kernal_compile.py"
 
 
 [[pages]]
@@ -2189,7 +2181,7 @@ scope = "system"
 [[pages.layout.items]]
 type = "toggle"
 [pages.layout.items.properties]
-title = "Dusky Power Saver"
+title = "Alonix Power Saver"
 icon = "battery-level-80-symbolic"
 description = "Optimize for battery life (TUI)"
 key = "power_saver_state"
@@ -2208,7 +2200,7 @@ terminal = false
 [[pages.layout.items]]
 type = "button"
 [pages.layout.items.properties]
-title = "Dusky Power Manager"
+title = "Alonix Power Manager"
 button_text = "Open"
 description = "Configure lid, power key, and logind.conf settings"
 icon = "preferences-system-power-symbolic"
@@ -2334,7 +2326,7 @@ description = ""
 [[pages.layout.items]]
 type = "button"
 [pages.layout.items.properties]
-title = "Dusky Display (TUI)"
+title = "Alonix Display (TUI)"
 button_text = "Open"
 description = "Resolution, positioning, and setup"
 icon = "video-display-symbolic"
@@ -2394,7 +2386,7 @@ icon = "audio-volume-high-symbolic"
 type = "warning_banner"
 [pages.layout.properties]
 title = ""
-message = "Denoise requires Dusky Audio to be On."
+message = "Denoise requires Alonix Audio to be On."
 icon = ""
 compact = true
 
@@ -2414,7 +2406,7 @@ title = "Quick Audio"
 [[pages.layout.items]]
 type = "toggle_card"
 [pages.layout.items.properties]
-title = "Dusky Audio"
+title = "Alonix Audio"
 icon = "audio-headset-symbolic"
 state_command = "python3 $HOME/user_scripts/audio/dusky_audio_studio/dusky_audio_studio.py --status | grep -q '^ON' && echo yes || echo no"
 interval = 3
@@ -2506,7 +2498,7 @@ terminal = false
 [[pages.layout]]
 type = "section"
 [pages.layout.properties]
-title = "Dusky Audio Studio & DSP"
+title = "Alonix Audio Studio & DSP"
 icon = "applications-multimedia-symbolic"
 description = "Real-Time Vocoder, 9-Band EQ, Spatial DSP & Two-Way Denoise"
 
@@ -2902,7 +2894,7 @@ title = "Hyprland Appearance"
 [[pages.layout.items.layout.items]]
 type = "button"
 [pages.layout.items.layout.items.properties]
-title = "Dusky Appearance TUI"
+title = "Alonix Appearance TUI"
 button_text = "Open"
 description = "Configure borders, gaps, colors"
 icon = "preferences-desktop-display-symbolic"
@@ -3071,7 +3063,7 @@ description = ""
 [[pages.layout.items]]
 type = "button"
 [pages.layout.items.properties]
-title = "Dusky Waybar Select"
+title = "Alonix Waybar Select"
 description = "Choose Status Bar Style"
 icon = "view-more-symbolic"
 [pages.layout.items.on_press]
@@ -3117,7 +3109,7 @@ icon = "system-lock-screen-symbolic"
 [[pages.layout.items.items]]
 type = "button"
 [pages.layout.items.items.properties]
-title = "Dusky Hyprlock TUI"
+title = "Alonix Hyprlock TUI"
 button_text = "Open"
 description = "Swap Lock Screen Layout"
 icon = "system-lock-screen-symbolic"
@@ -3130,7 +3122,7 @@ command = "foot --app-id=dusky_tui --hold python3 $HOME/user_scripts/hyprlock/tu
 [[pages.layout.items.items]]
 type = "button"
 [pages.layout.items.items.properties]
-title = "Dusky Hypridle TUI"
+title = "Alonix Hypridle TUI"
 button_text = "Open"
 description = "Customize Hypridle timings (TUI)"
 icon = "preferences-system-time-symbolic"
@@ -3738,7 +3730,7 @@ command = "kitty --class dusky_keybinds.sh --hold sh -c \"$HOME/user_scripts/hyp
 [[pages.layout.items.layout.items]]
 type = "button"
 [pages.layout.items.layout.items.properties]
-title = "Dusky Keys"
+title = "Alonix Keys"
 description = "On-screen keypress visualizer"
 icon = "input-keyboard-symbolic"
 
@@ -3986,7 +3978,7 @@ title = "Prompt Management"
 [[pages.layout.items.layout.items]]
 type = "button"
 [pages.layout.items.layout.items.properties]
-title = "Dusky Starship Select"
+title = "Alonix Starship Select"
 description = "Launch TUI to switch prompt style"
 icon = "utilities-terminal-symbolic"
 [pages.layout.items.layout.items.on_press]
@@ -4009,7 +4001,7 @@ title = "Waybar Management"
 [[pages.layout.items.layout.items]]
 type = "button"
 [pages.layout.items.layout.items.properties]
-title = "Dusky Waybar Select"
+title = "Alonix Waybar Select"
 description = "Launch TUI to swap configs (Preview)"
 icon = "view-more-symbolic"
 [pages.layout.items.layout.items.on_press]
@@ -4175,7 +4167,7 @@ title = "Hyprlock Management"
 [[pages.layout.items.layout.items]]
 type = "button"
 [pages.layout.items.layout.items.properties]
-title = "Dusky Hyprlock Select"
+title = "Alonix Hyprlock Select"
 description = "Swap Lock Screen Layout (TUI)"
 icon = "system-lock-screen-symbolic"
 [pages.layout.items.layout.items.on_press]
@@ -4234,7 +4226,7 @@ icon = "dialog-warning-symbolic"
 [[pages.layout.items.layout]]
 type = "section"
 [pages.layout.items.layout.properties]
-title = "Dusky Default Hyprland"
+title = "Alonix Default Hyprland"
 description = "WARNING: Read Only - System Defaults"
 
 [[pages.layout.items.layout.items]]
@@ -4373,7 +4365,7 @@ icon = "view-grid-symbolic"
 style = "suggested"
 [pages.layout.items.on_press]
 type = "exec"
-command = "kitty --class DuskyKeybindsCheatsheet --title \"Dusky Keybinds Cheatsheet\" -e python3 $HOME/user_scripts/hypr/input/keybinds_cheatsheet.py"
+command = "kitty --class DuskyKeybindsCheatsheet --title \"Alonix Keybinds Cheatsheet\" -e python3 $HOME/user_scripts/hypr/input/keybinds_cheatsheet.py"
 
 [[pages]]
 id = "tools_and_ai"
@@ -4441,7 +4433,7 @@ description = ""
 [[pages.layout.items]]
 type = "button"
 [pages.layout.items.properties]
-title = "Dusky TTS (Phonon)"
+title = "Alonix TTS (Phonon)"
 button_text = "Install"
 description = "Gradium Phonon (CPU q8, optional Nvidia CUDA)"
 icon = "audio-speakers-symbolic"
@@ -4476,7 +4468,7 @@ description = ""
 [[pages.layout.items]]
 type = "button"
 [pages.layout.items.properties]
-title = "Dusky STT (Parakeet)"
+title = "Alonix STT (Parakeet)"
 button_text = "Install"
 description = "Supports Nvidia, AMD, CPU"
 icon = "microphone-sensitivity-high-symbolic"
@@ -4622,14 +4614,14 @@ terminal = false
 [[pages.layout]]
 type = "section"
 [pages.layout.properties]
-title = "Dusky Enhancements"
+title = "Alonix Enhancements"
 icon = ""
 description = "Optional components"
 
 [[pages.layout.items]]
 type = "button"
 [pages.layout.items.properties]
-title = "Optional Dusky Packages"
+title = "Optional Alonix Packages"
 button_text = "Install"
 description = "Install extra utilities"
 icon = "package-x-generic-symbolic"
@@ -4642,7 +4634,7 @@ command = "kitty --class 090_paru_packages_optional.sh --hold sh -c \"$HOME/user
 [[pages.layout.items]]
 type = "button"
 [pages.layout.items.properties]
-title = "Dusky Wallpaper Pack"
+title = "Alonix Wallpaper Pack"
 description = "Download ~2 GB of wallpapers"
 icon = "image-x-generic-symbolic"
 [pages.layout.items.on_press]
@@ -4833,7 +4825,7 @@ type = "button"
 [pages.layout.items.layout.items.properties]
 title = "Step 3: Install"
 button_text = "Install"
-description = "Setup Dusky Wayclick"
+description = "Setup Alonix Wayclick"
 icon = "system-software-install-symbolic"
 
 style = "suggested"
@@ -5114,7 +5106,7 @@ terminal = false
 type = "button"
 [pages.layout.items.properties]
 title = "Fix Firefox Theme"
-description = "Provision Dusky Sites / userChrome theme hooks"
+description = "Provision Alonix Sites / userChrome theme hooks"
 icon = "web-browser-symbolic"
 [pages.layout.items.on_press]
 type = "exec"
@@ -5265,17 +5257,17 @@ title = "About"
 [[pages.layout]]
 type = "section"
 [pages.layout.properties]
-title = "About Dusky"
-description = "Version and details about Dusky System"
+title = "About Alonix"
+description = "Version and details about Alonix System"
 icon = ""
 
 [[pages.layout.items]]
 type = "label"
 [pages.layout.items.properties]
-title = "Dusky Version"
+title = "Alonix Version"
 [pages.layout.items.value]
-type = "file"
-path = "~/.config/dusky/version"
+type = "exec"
+command = "pacman -Q alonix-core"
 
 [[pages.layout.items]]
 type = "label"

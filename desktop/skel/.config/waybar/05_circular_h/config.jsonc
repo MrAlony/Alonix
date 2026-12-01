@@ -43,7 +43,7 @@
     },
     "custom/arch": {
         "format": "󰌽",
-        "tooltip-format": "LMB: Dusky Center\nRMB: Dusky Tray",
+        "tooltip-format": "LMB: Alonix Center\nRMB: Alonix Tray",
         "on-click": "\"$HOME/.local/bin/dusky_center\"",
         "on-click-right": "\"$HOME/.local/bin/dusky_tray\""
     },
@@ -101,7 +101,7 @@
         "return-type": "json",
         "format": "{}",
         "tooltip": true,
-        "on-click": "dusky-run kitty --class system_update.sh --hold -e ~/user_scripts/update_dusky/system_update.sh --all"
+        "on-click": "dusky-run kitty --class system_update.sh --hold -e alonix update --apply"
     },
 
     // === MODULES: LEFT ===

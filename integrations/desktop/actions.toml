@@ -37,7 +37,7 @@ requires = ["/usr/bin/alonix"]
 
 [actions.system]
 group = ["System"]
-label = "Dusky System Menu"
+label = "Alonix System Menu"
 icon = "preferences-system"
 keywords = "system settings tools menus"
 argv = ["~/user_scripts/rofi/system_menu.sh"]
@@ -107,42 +107,42 @@ argv = ["~/.local/bin/dusky_webapp", "--remove"]
 
 [actions.dusky_center]
 group = ["System"]
-label = "Dusky Center"
+label = "Alonix Center"
 icon = "preferences-system"
 keywords = "control center settings config gui rust"
-argv = ["~/.local/bin/dusky_center"]
+argv = ["alonix-center"]
 
 [actions.dusky_tray]
 group = ["System"]
-label = "Dusky Tray (Quick Panel)"
+label = "Alonix Tray (Quick Panel)"
 icon = "preferences-system"
 keywords = "quick panel volume brightness bluetooth power profile"
-argv = ["~/.local/bin/dusky_tray"]
+argv = ["dusky_tray"]
 
 [actions.dusky_papers]
 group = ["System", "Appearance"]
-label = "Dusky Papers (Wallpapers)"
+label = "Alonix Papers (Wallpapers)"
 icon = "preferences-desktop-wallpaper"
 keywords = "wallpaper background papers matugen"
-argv = ["~/.local/bin/dusky_papers"]
+argv = ["dusky_papers"]
 
 [actions.dusky_gpu]
 group = ["System"]
-label = "Dusky GPU"
+label = "Alonix GPU"
 icon = "video-display"
 keywords = "gpu rtx nvidia intel prime vfio windows"
-argv = ["~/.local/bin/dusky-gpu"]
+argv = ["dusky-gpu"]
 
 [actions.windows_in_dusky]
 group = ["System"]
-label = "Windows in Dusky"
+label = "Windows in Alonix"
 icon = "computer"
 keywords = "windows vm looking glass spice rtx passthrough"
-argv = ["~/.local/bin/windows-in-dusky"]
+argv = ["windows-in-dusky"]
 
 [actions.glance]
 group = ["Tools"]
-label = "Dusky Glance HUD"
+label = "Alonix Glance HUD"
 icon = "utilities-system-monitor"
 keywords = "hud timer pomodoro alarm clock cpu ram network"
 argv = ["~/user_scripts/rofi/dusky_glance.sh"]

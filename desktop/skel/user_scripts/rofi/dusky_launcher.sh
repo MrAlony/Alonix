@@ -120,12 +120,12 @@ element-text {
 # Execute Rofi entirely natively to allow internal memory to multiply history correctly
 # Removed ALL custom cache overrides so Rofi uses ~/.cache/rofi atomically
 rofi -show combi \
-     -modes "drun,combi,Dusky:${SCRIPT_PATH} --rofi-mode" \
-     -combi-modes "drun,Dusky" \
+     -modes "drun,combi,Alonix:${SCRIPT_PATH} --rofi-mode" \
+     -combi-modes "drun,Alonix" \
      -combi-hide-mode-prefix true \
      -display-drun "󰀻 Apps" \
      -display-combi "󰜉 All" \
-     -display-Dusky "󰒓 Dusky" \
+     -display-Alonix "󰒓 Alonix" \
      -drun-match-fields "name,generic,exec,categories,keywords" \
      -tokenize \
      -matching fuzzy \

@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=Dusky Cooling
+Name=Alonix Cooling
 Comment=Instant thermal profile, fan telemetry, and CPU boost controls
 Icon=sensors-temperature-symbolic
 TryExec=/usr/bin/dusky-cooling

@@ -73,7 +73,7 @@ impl Guard {
         if unsafe { init_wayland_grab_raw(self.display as *mut _, self.surface as *mut _, cleared) }
             == 0
         {
-            eprintln!("Could not activate Dusky click-away focus grab");
+            eprintln!("Could not activate Alonix click-away focus grab");
             std::process::exit(1);
         }
         self.started = true;

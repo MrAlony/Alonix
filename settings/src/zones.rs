@@ -108,6 +108,8 @@ pub struct ProfileState {
     pub conflict_resolutions: BTreeMap<String, String>,
     #[serde(default)]
     pub applied_checksums: BTreeMap<String, String>,
+    #[serde(default)]
+    pub system_checksums: BTreeMap<String, String>,
 }
 
 impl ProfileState {

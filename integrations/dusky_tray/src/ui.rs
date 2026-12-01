@@ -1163,7 +1163,7 @@ impl TrayApp {
                     (theme.muted, Weight::Normal)
                 }
             }
-            "Pacman" | "AUR" | "Dusky commits (main)" => match Self::parse_leading_u64(value) {
+            "Pacman" | "AUR" | "Alonix commits (main)" => match Self::parse_leading_u64(value) {
                 Some(n) if n > 0 => (theme.accent, Weight::Semibold),
                 _ => (theme.muted, Weight::Normal),
             },
@@ -4041,7 +4041,7 @@ mod tests {
             "Disconnected",
             "Power: 14.2 W\nTemp: 52°C\nLMB: Open btop",
             "Memory: 8.0 GiB / 16.0 GiB (50%)\nDirty cache: 16.0 MiB\nSwap: 2.0 GiB / 8.0 GiB\nZRAM: 160 MiB physical · 4.0:1 ratio\nLMB: Open zramctl",
-            "Cached update counts\nPacman: 4\nAUR: 0\n\nLMB: System Update\nRMB: Dusky Update",
+            "Cached update counts\nPacman: 4\nAUR: 0\n\nLMB: System Update\nRMB: Alonix Update",
         ] {
             let elem = TrayApp::render_rich_tooltip(sample, theme);
             drop(elem);

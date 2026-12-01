@@ -1543,7 +1543,7 @@ impl CenterApp {
 
         let sidebar_header = row![
             Space::new().width(26),
-            text("Dusky")
+            text("Alonix")
                 .size(15)
                 .font(iced::Font {
                     weight: Weight::Bold,
@@ -5710,7 +5710,7 @@ type = "grid_section"
 [[pages.layout.items]]
 type = "grid_card"
 [pages.layout.items.properties]
-title = "Dusky"
+title = "Alonix"
 button_text_file = "{}"
 button_text_map = {{ "0" = "Updated", "default" = "Available" }}
 
@@ -5743,8 +5743,8 @@ title = "Night Light"
         assert!(!app.file_texts.contains_key(&badge_key));
 
         // Search cache populates on SearchChanged and clears on ClearSearch.
-        let _ = app.update(Message::SearchChanged("Dusky".into()));
-        assert!(app.search_cache.as_ref().is_some_and(|(q, total, hits)| q == "Dusky" && *total == 1 && hits.len() == 1));
+        let _ = app.update(Message::SearchChanged("Alonix".into()));
+        assert!(app.search_cache.as_ref().is_some_and(|(q, total, hits)| q == "Alonix" && *total == 1 && hits.len() == 1));
         let _ = app.view();
         let _ = app.update(Message::ClearSearch);
         assert!(app.search_cache.is_none());

@@ -1113,7 +1113,7 @@ impl DuskyPapersApp {
                 };
                 if let Err(error) = preferences.save(&self.config.preferences_file) {
                     self.error_message =
-                        Some(format!("Could not save Dusky Papers preferences: {error}"));
+                        Some(format!("Could not save Alonix Papers preferences: {error}"));
                 }
                 self.refilter();
                 Task::none()
@@ -1127,7 +1127,7 @@ impl DuskyPapersApp {
                 };
                 if let Err(error) = preferences.save(&self.config.preferences_file) {
                     self.error_message =
-                        Some(format!("Could not save Dusky Papers preferences: {error}"));
+                        Some(format!("Could not save Alonix Papers preferences: {error}"));
                 }
                 self.motion_profile = next_profile;
                 if !next_profile.is_enabled() {
@@ -1147,7 +1147,7 @@ impl DuskyPapersApp {
                 };
                 if let Err(error) = preferences.save(&self.config.preferences_file) {
                     self.error_message =
-                        Some(format!("Could not save Dusky Papers preferences: {error}"));
+                        Some(format!("Could not save Alonix Papers preferences: {error}"));
                 }
                 self.view_layout = next_layout;
                 if next_layout == ViewLayout::Grid {
@@ -1637,7 +1637,7 @@ impl DuskyPapersApp {
             });
 
         // Search capsule
-        let search_input = text_input("Dusky Papers  /", &self.search_query)
+        let search_input = text_input("Alonix Papers  /", &self.search_query)
             .id(iced_core::widget::Id::new("search_input"))
             .on_input(Message::SearchChanged)
             .on_submit(Message::SearchSubmitted)

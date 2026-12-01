@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=Dusky GPU
+Name=Alonix GPU
 Comment=Choose Intel or RTX for apps and manage Windows GPU handoff
 Icon=preferences-system
 TryExec=/usr/bin/dusky-gpu

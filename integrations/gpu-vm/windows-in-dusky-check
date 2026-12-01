@@ -64,7 +64,7 @@ for partition in "${partitions[@]}"; do
     check 'The physical partition has the expected permissions' \
         test "$(stat -Lc '%G %a' "$partition")" = 'kvm 660'
 done
-check 'Looking Glass uses Dusky shared memory' grep -Fq "model type='ivshmem-plain'" <<< "$domain_xml"
+check 'Looking Glass uses Alonix shared memory' grep -Fq "model type='ivshmem-plain'" <<< "$domain_xml"
 check 'Both RTX functions use managed libvirt assignment' test "$(grep -c "hostdev.*managed='yes'" <<< "$domain_xml")" -eq 2
 check 'Windows guest CPU keeps nested virtualization disabled' grep -Fq "<feature policy='disable' name='vmx'/>" <<< "$domain_xml"
 check 'Windows guest CPU keeps the 39-bit VFIO address limit' grep -Fq "<maxphysaddr mode='passthrough' limit='39'/>" <<< "$domain_xml"

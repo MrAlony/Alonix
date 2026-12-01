@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=Dusky Store
+Name=Alonix Store
 Comment=Discover, install, and update software
 Exec=dusky-run dusky_store
 Icon=system-software-install

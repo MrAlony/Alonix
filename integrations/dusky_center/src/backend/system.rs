@@ -36,7 +36,7 @@ pub fn runtime_dir() -> PathBuf {
                 } else { base.join("dusky_tray") }
             });
             if let Some(directory) = select_runtime_dir(directories) { return directory; }
-            eprintln!("Could not find a writable tmpfs directory for Dusky Center");
+            eprintln!("Could not find a writable tmpfs directory for Alonix Center");
             std::process::exit(1);
         })
         .clone()
@@ -1277,7 +1277,7 @@ fn parse_updates(cached: &str, behind: &str) -> UpdatesState {
     let counts = [count("pacman"), count("aur"), dusky];
     let total: u64 = counts.iter().flatten().sum();
     let unknown = counts.iter().any(Option::is_none);
-    let details = ["Pacman", "AUR", "Dusky commits (main)"]
+    let details = ["Pacman", "AUR", "Alonix commits (main)"]
         .into_iter()
         .zip(counts)
         .map(|(name, n)| {
@@ -1297,7 +1297,7 @@ fn parse_updates(cached: &str, behind: &str) -> UpdatesState {
             String::new()
         },
         tooltip: format!(
-            "Cached update counts\n{details}\n\nLMB: System Update | RMB: Dusky Update"
+            "Cached update counts\n{details}\n\nLMB: System Update | RMB: Alonix Update"
         ),
     }
 }

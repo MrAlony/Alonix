@@ -4,7 +4,7 @@
 terminal    = "kitty"
 fileManager = "thunar"
 menu        = "rofi -show drun"
-browser     = "zen-browser"
+browser     = os.execute("command -v zen-browser >/dev/null 2>&1") and "zen-browser" or "firefox"
 textEditor  = "mousepad"
 
 -- Auto-dismiss any open Rofi menu when non-Rofi Hyprland shortcuts fire.

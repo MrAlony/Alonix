@@ -9,7 +9,7 @@ license=('MIT')
 depends=(
   'git' 'systemd' 'glibc' 'python' 'python-gobject' 'python-rich'
   'hyprland' 'waybar' 'rofi' 'kitty' 'mako' 'awww' 'matugen'
-  'thunar' 'mousepad' 'papirus-icon-theme' 'ttf-jetbrains-mono-nerd'
+  'thunar' 'mousepad' 'firefox' 'papirus-icon-theme' 'ttf-jetbrains-mono-nerd'
   'jq' 'socat' 'grim' 'slurp' 'wl-clipboard' 'cliphist' 'expac' 'fzf'
   'hyprpolkitagent' 'xdg-desktop-portal-hyprland'
   'brightnessctl' 'pamixer' 'playerctl'
@@ -24,7 +24,7 @@ build() {
 
   for app in dusky_center dusky_papers dusky_tray; do
     cd "${ALONIX_SRC_DIR}/integrations/${app}"
-    CFLAGS="-O2" CXXFLAGS="-O2" CARGO_TARGET_DIR="${srcdir}/${app}-target" RUSTFLAGS="" cargo build --release --locked
+    CFLAGS="-O2" CXXFLAGS="-O2" CARGO_TARGET_DIR="${srcdir}/ui-target" RUSTFLAGS="" cargo build --release --locked
   done
 }
 
@@ -34,9 +34,17 @@ package() {
   ln -s alonix-run "${pkgdir}/usr/bin/dusky-run"
 
   # Dusky Rust UI binaries built from source (on-demand)
-  install -Dm755 "${srcdir}/dusky_center-target/release/dusky_center" "${pkgdir}/usr/bin/dusky_center"
-  install -Dm755 "${srcdir}/dusky_papers-target/release/dusky_papers" "${pkgdir}/usr/bin/dusky_papers"
-  install -Dm755 "${srcdir}/dusky_tray-target/release/dusky_tray" "${pkgdir}/usr/bin/dusky_tray"
+  install -Dm755 "${srcdir}/ui-target/release/dusky_center" "${pkgdir}/usr/bin/dusky_center"
+  install -Dm755 "${srcdir}/ui-target/release/dusky_papers" "${pkgdir}/usr/bin/dusky_papers"
+  install -Dm755 "${srcdir}/ui-target/release/dusky_tray" "${pkgdir}/usr/bin/dusky_tray"
+
+  ln -s dusky_center "${pkgdir}/usr/bin/alonix-center"
+  ln -s dusky_papers "${pkgdir}/usr/bin/alonix-papers"
+  ln -s dusky_tray "${pkgdir}/usr/bin/alonix-tray"
+
+  # OS identity and pacman hook
+  install -Dm644 "${ALONIX_SRC_DIR}/desktop/os-release" "${pkgdir}/usr/share/alonix/os-release"
+  install -Dm644 "${ALONIX_SRC_DIR}/packages/alonix-core/alonix-os-release.hook" "${pkgdir}/usr/share/libalpm/hooks/alonix-os-release.hook"
 
   # Canonical Spotlight + Store add-on
   install -d "${pkgdir}/usr/share/alonix/desktop"

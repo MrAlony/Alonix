@@ -179,7 +179,7 @@
         "return-type": "json",
         "format": "{}",
         "tooltip": true,
-        "on-click": "dusky-run kitty --class system_update.sh --hold -e ~/user_scripts/update_dusky/system_update.sh --all"
+        "on-click": "dusky-run kitty --class system_update.sh --hold -e alonix update --apply"
     },
 
     "pulseaudio": {
@@ -246,7 +246,7 @@
         "align": 0.5,
         "format": "",
         "tooltip": true,
-        "tooltip-format": "Power Menu\nLMB: Power Menu\nRMB: Dusky Center",
+        "tooltip-format": "Power Menu\nLMB: Power Menu\nRMB: Alonix Center",
         "on-click": "dusky-run ~/user_scripts/wlogout/wlogout_scale.sh",
         "on-click-right": "\"$HOME/.local/bin/dusky_center\""
     },

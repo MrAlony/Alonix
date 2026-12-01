@@ -25,7 +25,7 @@ DUSKY_CENTER_CONFIGS = (
 )
 GROUP_ICONS = {
     APPS: "view-app-grid-symbolic,system-run",
-    ("Dusky",): "preferences-system",
+    ("Alonix",): "preferences-system",
     ("Software",): "system-software-install",
     ("System",): "preferences-system",
     ("Tools",): "applications-accessories",
@@ -142,7 +142,7 @@ def dusky_center_actions():
                 desc = clean(str(props.get("description", "")))
                 icon = clean(str(props.get("icon", ""))) or page_icon
                 keywords = " ".join(filter(None, (page_title, sec_title, desc)))
-                yield Entry(f"dc:{page_id}_{s_idx}_{i_idx}", title, icon, ("Dusky", page_title), keywords, argv)
+                yield Entry(f"dc:{page_id}_{s_idx}_{i_idx}", title, icon, ("Alonix", page_title), keywords, argv)
 
 
 def applications():
@@ -264,7 +264,7 @@ def main():
         apps = list(applications())
         for entry in custom:
             print(f"{entry.key}: {' › '.join((*entry.path, entry.label))}")
-        print(f"{len(custom)} custom actions, {len(center)} Dusky Center actions, {len(apps)} installed applications")
+        print(f"{len(custom)} custom actions, {len(center)} Alonix Center actions, {len(apps)} installed applications")
         return
     with (RUNTIME / "dusky-spotlight.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)

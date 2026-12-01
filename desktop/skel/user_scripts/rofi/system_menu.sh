@@ -110,7 +110,7 @@ declare -agr NETWORK_MENU=(
 )
 
 declare -agr SYSTEM_MENU=(
-    '  Dusky Updater'
+    '  Alonix Updater'
     '  Arch Updater'
     '  Fastfetch'
     '  Dysk Usage'
@@ -156,7 +156,7 @@ declare -agr POWER_MENU=(
 )
 
 declare -agr CONFIGS_MENU=(
-    '  Dusky Center'
+    '  Alonix Center'
     '  Hypr Reload'
     '  Main Config'
     '  Keybinds'
@@ -256,7 +256,7 @@ menu_select() {
     local preselect="${3-}"
     local hint="${4-}"
     local -n options="$array_name"
-    local -a cmd=("${ROFI_BASE_CMD[@]}" -theme-str "$ROFI_THEME_MAIN" -p "$prompt" -window-title "Dusky - $prompt")
+    local -a cmd=("${ROFI_BASE_CMD[@]}" -theme-str "$ROFI_THEME_MAIN" -p "$prompt" -window-title "Alonix - $prompt")
 
     if [[ -n "$hint" ]]; then
         cmd+=(-mesg "$hint")
@@ -360,7 +360,7 @@ perform_global_search() {
     mapfile -t results <<< "$search_output"
 
     local selected_relative
-    selected_relative=$(printf '%s\n' "${results[@]}" | "${ROFI_BASE_CMD[@]}" -theme-str "$ROFI_THEME_SEARCH" -p "Search" -window-title "Dusky - Search") || return 0
+    selected_relative=$(printf '%s\n' "${results[@]}" | "${ROFI_BASE_CMD[@]}" -theme-str "$ROFI_THEME_SEARCH" -p "Search" -window-title "Alonix - Search") || return 0
     [[ -n "$selected_relative" ]] || return 0
 
     local resolved_path
@@ -572,8 +572,8 @@ show_system_menu() {
         choice=$(menu_select "System" SYSTEM_MENU "" "$SUB_HINT") || return 0
 
         case "$choice" in
-            '  Dusky Updater')
-                run_term_hold "update_dusky" bash -c "'$SCRIPTS_DIR/update_dusky/python/update_dusky_supervisor.py'"
+            '  Alonix Updater')
+                run_term_hold "alonix-update" alonix update --apply
                 ;;
             '  Arch Updater')
                 run_term_hold "arch_update" bash -c "paru -Syu"
@@ -725,7 +725,7 @@ show_configs_menu() {
         choice=$(menu_select "Configs" CONFIGS_MENU "" "$SUB_HINT") || return 0
 
         case "$choice" in
-            '  Dusky Center')
+            '  Alonix Center')
                 run_app dusky_center
                 ;;
             '  Hypr Reload')

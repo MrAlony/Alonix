@@ -111,16 +111,13 @@ hl.bind(
 --     { description = "Rofi Wallpaper Selector" }
 -- )
 
-hl.bind(
-    "SUPER + SPACE",
-    hl.dsp.exec_cmd([[dusky-run dusky_center]]),
-    { description = "Dusky Center" }
-)
+-- SUPER + SPACE is bound to Alonix Spotlight in source/alonix_defaults.lua.
+-- SUPER + ALT + SPACE is bound to Alonix Control Center (/usr/bin/alonix-center).
 
 hl.bind(
     "CTRL + ALT + SPACE",
     hl.dsp.exec_cmd("pkill rofi; " .. dusky_scripts .. "rofi/dusky_glance.sh"),
-    { description = "Dusky Glance" }
+    { description = "Alonix Glance" }
 )
 
 -- Rofi Powermenu
@@ -164,8 +161,8 @@ cond_bind(
 for _, key in ipairs({ "ALT + 4", "CTRL + SPACE" }) do
     cond_bind(
         key,
-        hl.dsp.exec_cmd(HOME .. "/.local/bin/dusky_papers"),
-        { description = "Dusky Papers" }
+        hl.dsp.exec_cmd("/usr/bin/alonix-papers"),
+        { description = "Alonix Papers" }
     )
 end
 
@@ -321,8 +318,8 @@ hl.bind(
 -- Toggle: kill the open panel if it is running, otherwise launch it.
 cond_bind(
     "ALT + V",
-    hl.dsp.exec_cmd([["$HOME/.local/bin/dusky_tray"]]),
-    { description = "Dusky Tray (Toggle)" }
+    hl.dsp.exec_cmd([["/usr/bin/alonix-tray"]]),
+    { description = "Alonix Tray (Toggle)" }
 )
 
 hl.bind(
@@ -550,7 +547,7 @@ hl.bind(
 hl.bind(
     "SHIFT + CTRL + ALT + space",
     hl.dsp.exec_cmd("pkill rofi; " .. dusky_scripts .. "rofi/dusky_rofi_screenshot.sh"),
-    { description = "Dusky Screenshoter" }
+    { description = "Alonix Screenshoter" }
 )
 
 
@@ -582,7 +579,7 @@ hl.bind(
 hl.bind(
     "SUPER + ALT + SHIFT + G",
     hl.dsp.exec_cmd("foot --app-id=dusky_tui python $HOME/user_scripts/dusky_tui/python/main/main.py $HOME/user_scripts/gaming/runner/tui/tui_dusky_games.py"),
-    { description = "Dusky Games TUI" }
+    { description = "Alonix Games TUI" }
 )
 
 -- OCR (Tesseract)
@@ -602,7 +599,7 @@ hl.bind(
 hl.bind(
     "SUPER + ALT + O",
     hl.dsp.exec_cmd(dusky_scripts .. "llm/llm_side_panal/toggle_llm_side_panal.sh"),
-    { description = "Dusky AI LLM Side Panel" }
+    { description = "Alonix AI LLM Side Panel" }
 )
 
 -- Music Recognition
@@ -618,7 +615,7 @@ hl.bind(
 hl.bind(
     "SUPER + O",
     hl.dsp.exec_cmd("wl-copy \"$(wl-paste -p)\" && " .. dusky_scripts .. "tts_stt/dusky_phonon/trigger.sh"),
-    { description = "TTS Dusky Phonon" }
+    { description = "TTS Alonix Phonon" }
 )
 
 -- Dusky Phonon TTS - VC Routed
@@ -712,11 +709,7 @@ hl.bind(
 
 
 
-hl.bind(
-    "SUPER + A",
-    hl.dsp.window.fullscreen({ mode = "fullscreen", action = "toggle" }),
-    { description = "Window Fullscreen" }
-)
+-- SUPER + A fullscreen (with Helium tab-bar preservation) is bound in source/alonix_defaults.lua.
 
 hl.bind(
     "SUPER + SHIFT + A",
@@ -928,25 +921,25 @@ hl.bind(
 hl.bind(
     "ALT + TAB",
     hl.dsp.exec_cmd("dusky_overview"),
-    { description = "Dusky Overview", repeating = true }
+    { description = "Alonix Overview", repeating = true }
 )
 
 hl.bind(
     "ALT + SHIFT + TAB",
     hl.dsp.exec_cmd("dusky_overview --reverse"),
-    { description = "Dusky Overview (Reverse)", repeating = true }
+    { description = "Alonix Overview (Reverse)", repeating = true }
 )
 
 hl.bind(
     "CTRL + ALT + TAB",
     hl.dsp.exec_cmd("dusky_overview --detailed"),
-    { description = "Dusky Overview (Detailed Window Next)", repeating = true }
+    { description = "Alonix Overview (Detailed Window Next)", repeating = true }
 )
 
 hl.bind(
     "CTRL + ALT + SHIFT + TAB",
     hl.dsp.exec_cmd("dusky_overview --detailed --reverse"),
-    { description = "Dusky Overview (Detailed Window Prev)", repeating = true }
+    { description = "Alonix Overview (Detailed Window Prev)", repeating = true }
 )
 
 hl.bind(
@@ -1394,7 +1387,7 @@ cond_bind(
 hl.bind(
     "ALT + N",
     hl.dsp.exec_cmd("dusky-run " .. dusky_scripts .. "audio/dusky_audio_studio/dusky_audio_studio.py"),
-    { description = "Dusky Audio Studio & Voice DSP", submap_universal = true }
+    { description = "Alonix Audio Studio & Voice DSP", submap_universal = true }
 )
 
 -- Calculator

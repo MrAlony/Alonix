@@ -242,9 +242,9 @@ on_right = "~/user_scripts/rofi/shader_menu.sh"
 id = "updates"
 icon = "folder-download-symbolic"
 label = "Updates"
-tooltip = "Updates\nLMB: System Update\nRMB: Dusky Update"
-on_left = "dusky-run kitty --class system_update.sh --hold sh -c '~/user_scripts/update_dusky/system_update.sh --all'"
-on_right = "dusky-run kitty --class update_dusky.py --hold sh -c '~/user_scripts/update_dusky/python/update_dusky_supervisor.py'"
+tooltip = "Updates\nLMB: System Update\nRMB: Alonix Update"
+on_left = "dusky-run kitty --class system_update.sh --hold alonix update --apply"
+on_right = "dusky-run kitty --class update_dusky.py --hold alonix update --apply"
 
 [[toggles]]
 id = "audio"

@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=Windows in Dusky
+Name=Windows in Alonix
 Comment=Open Windows and manage the RTX handoff
 Icon=computer
 TryExec=/usr/bin/windows-in-dusky

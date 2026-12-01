@@ -124,11 +124,13 @@ echo "en_US.UTF-8 UTF-8" > /etc/locale.gen
 locale-gen
 echo "LANG=en_US.UTF-8" > /etc/locale.conf
 echo "alonix-lab" > /etc/hostname
+printf '%s\\n' 'NAME="Alonix"' 'PRETTY_NAME="Alonix"' 'ID=alonix' 'ID_LIKE=arch' 'BUILD_ID=rolling' > /etc/os-release.alonix
+mv -Tf /etc/os-release.alonix /etc/os-release
 
 bootctl install
 PARTUUID=$(blkid -s PARTUUID -o value /dev/vda2)
 printf "default arch.conf\\ntimeout 1\\neditor no\\n" > /boot/loader/loader.conf
-printf "title   Alonix Lab Arch\\nlinux   /vmlinuz-linux\\ninitrd  /initramfs-linux.img\\noptions root=PARTUUID=%s rootflags=subvol=@ rw quiet\\n" "$PARTUUID" > /boot/loader/entries/arch.conf
+printf "title   Alonix\\nlinux   /vmlinuz-linux\\ninitrd  /initramfs-linux.img\\noptions root=PARTUUID=%s rootflags=subvol=@ rw quiet\\n" "$PARTUUID" > /boot/loader/entries/arch.conf
 
 useradd -m -G wheel,seat -s /bin/bash tester
 echo "tester ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/99-lab-tester

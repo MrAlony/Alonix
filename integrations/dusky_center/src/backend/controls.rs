@@ -1205,10 +1205,10 @@ mod tests {
     #[test]
     fn structured_actions_preserve_arguments_and_shell_programs() {
         let action: ActionConfig =
-            toml::from_str("type='argv'\nargv=['printf','<%s>','Dusky Updater','two words']")
+            toml::from_str("type='argv'\nargv=['printf','<%s>','Alonix Updater','two words']")
                 .unwrap();
         let out = run_command(&action_argv(&action), Duration::from_secs(1), true).unwrap();
-        assert_eq!(out.stdout, "<Dusky Updater><two words>");
+        assert_eq!(out.stdout, "<Alonix Updater><two words>");
         let action: ActionConfig =
             toml::from_str("type='argv'\nargv=['bash','-c','printf %s \"$1\"','fixture','a b']")
                 .unwrap();
@@ -1330,7 +1330,7 @@ mod tests {
             path: path.clone(),
             unit: unit.clone(),
         };
-        std::fs::write(path, "[Unit]\nDescription=Dusky Center isolated test\n[Service]\nExecStart=/usr/bin/sleep infinity\n[Install]\nWantedBy=default.target\n").unwrap();
+        std::fs::write(path, "[Unit]\nDescription=Alonix Center isolated test\n[Service]\nExecStart=/usr/bin/sleep infinity\n[Install]\nWantedBy=default.target\n").unwrap();
         checked_run(
             &["systemctl".into(), "--user".into(), "daemon-reload".into()],
             Duration::from_secs(4),

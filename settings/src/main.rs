@@ -54,6 +54,8 @@ enum Commands {
     Render {
         target: Option<String>,
     },
+    /// Sync release-owned files from /usr/share/alonix/skel and re-render targets
+    SyncSystem,
     /// Commit current My Alonix changes to local Git history
     Commit {
         #[arg(short, long)]
@@ -205,6 +207,16 @@ fn run() -> std::io::Result<()> {
                 }
             }
             state.save(&paths.profile_state_file())?;
+        }
+        Commands::SyncSystem => {
+            let _lock = FlockGuard::acquire(&paths.lock_file())?;
+            let mut state = ProfileState::load(&paths.profile_state_file())?;
+            let synced = git_profile::sync_system_owned_files(&paths, &mut state)?;
+            for t in SUPPORTED_TARGETS {
+                render_target(&paths, &mut state, t)?;
+            }
+            state.save(&paths.profile_state_file())?;
+            println!("Synced {synced} release-owned files and re-rendered targets.");
         }
         Commands::Commit { message } => {
             let _lock = FlockGuard::acquire(&paths.lock_file())?;
