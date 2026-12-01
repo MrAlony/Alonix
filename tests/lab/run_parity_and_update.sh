@@ -168,8 +168,8 @@ export XDG_RUNTIME_DIR="/run/user/$(id -u)"
 export HYPRLAND_INSTANCE_SIGNATURE="$(ls "$XDG_RUNTIME_DIR/hypr" | head -n1)"
 export WAYLAND_DISPLAY="wayland-1"
 pkill -x kitty || true
-windows-in-dusky status || true
-dusky-cooling --help >/dev/null 2>&1 || true
+windows-in-dusky status
+dusky-cooling status
 
 # Personal override before Release B upgrade
 alonix set kitty background "#1a1b26"

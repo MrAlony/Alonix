@@ -11,6 +11,10 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, "/usr/share/alonix/lib")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hardware"))
+import alonix_hw
+
 TITLE = "Alonix Cooling"
 RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp"))
 ENV = {**os.environ, "LC_ALL": "C"}
@@ -169,38 +173,42 @@ def select(prompt, message_markup, choices, *, width=540, max_lines=14, placehol
         idx = int(res.stdout.strip())
         if idx < len(choices):
             return idx
+    if res.returncode == 1 and not res.stderr.strip():
+        return None
+    err = res.stderr.strip() or f"Rofi failed (exit {res.returncode})"
+    notify(f"Menu fallback: {err}", urgent=True)
+    if shutil.which("kitty"):
+        run("kitty", "--hold", "/usr/bin/dusky-cooling", "status", timeout=None)
     return None
 
 
 def telemetry():
+    cool = alonix_hw.discover_cooling()
+    gpu_inv = alonix_hw.discover_gpus()
+
     coretemp = find_hwmon("coretemp")
     dell_smm = find_hwmon("dell_smm")
-    pp = read_text(PP_PATH, "unknown")
-    turbo = {"0": "Enabled", "1": "Disabled"}.get(read_text(TURBO_PATH), "Unavailable")
+    pp = cool.platform_profile or "unknown"
+    turbo = {"enabled": "Enabled", "disabled": "Disabled"}.get(cool.boost_state, "Unavailable")
     epp_values = {read_text(policy, "unknown") for policy in epp_policies()}
     epp = next(iter(epp_values)) if len(epp_values) == 1 else "mixed" if epp_values else "unavailable"
 
-    rtx_state = "N/A"
-    if RTX_PCI.exists():
-        try:
-            drv = (RTX_PCI / "driver").readlink().name
-        except FileNotFoundError:
-            drv = "unbound"
-        if drv == "nvidia":
-            pm = read_text(RTX_PCI / "power/runtime_status", "unknown")
-            pwr = read_text(RTX_PCI / "power_state", "?")
-            if pm == "active" and shutil.which("nvidia-smi"):
-                try:
-                    smi = run("nvidia-smi", "-i", RTX_PCI.name, "--query-gpu=temperature.gpu",
-                              "--format=csv,noheader,nounits", timeout=2)
-                    gpu_c = smi.stdout.strip()
-                    rtx_state = f"{gpu_c}°C (Active)" if smi.returncode == 0 and gpu_c.isdigit() else f"{pm} ({pwr})"
-                except (OSError, subprocess.TimeoutExpired):
-                    rtx_state = f"{pm} ({pwr})"
-            else:
-                rtx_state = f"{pm.capitalize()} ({pwr})"
+    if gpu_inv.discrete:
+        d = gpu_inv.discrete
+        if d.driver == "nvidia" and d.runtime_status == "active" and shutil.which("nvidia-smi"):
+            try:
+                smi = run("nvidia-smi", "-i", d.pci_addr, "--query-gpu=temperature.gpu",
+                          "--format=csv,noheader,nounits", timeout=2)
+                gpu_c = smi.stdout.strip()
+                gpu_state = f"{gpu_c}°C (Active)" if smi.returncode == 0 and gpu_c.isdigit() else f"{d.runtime_status} ({d.driver})"
+            except (OSError, subprocess.TimeoutExpired):
+                gpu_state = f"{d.runtime_status} ({d.driver})"
         else:
-            rtx_state = drv
+            gpu_state = f"{d.vendor_name} ({d.driver or 'unbound'}, {d.runtime_status})"
+    elif gpu_inv.primary:
+        gpu_state = gpu_inv.primary.label
+    else:
+        gpu_state = "Software rendering"
 
     tlp_state = "unknown"
     if TLP_TOGGLE.is_file():
@@ -211,13 +219,19 @@ def telemetry():
         except (OSError, subprocess.TimeoutExpired):
             pass
 
+    cpu_temp = sensor(coretemp, "temp1_input", temperature=True)
+    if cpu_temp == "Unavailable":
+        first_temp = next((s.value_str for s in cool.sensors if s.kind == "temp"), "Unavailable")
+        cpu_temp = first_temp
+
     return {
-        "cpu_c": sensor(coretemp, "temp1_input", temperature=True),
+        "cpu_c": cpu_temp,
         "ec_c": sensor(dell_smm, "temp3_input", temperature=True),
         **{name: sensor(dell_smm, attr) for name, attr in (
             ("fan1", "fan1_input"), ("fan2", "fan2_input"), ("pwm1", "pwm1"), ("pwm2", "pwm2"),
         )},
-        "pp": pp, "turbo": turbo, "epp": epp, "rtx": rtx_state, "tlp": tlp_state,
+        "pp": pp, "turbo": turbo, "epp": epp, "rtx": gpu_state, "tlp": tlp_state,
+        "cool_inv": cool, "gpu_inv": gpu_inv,
     }
 
 
@@ -438,14 +452,18 @@ def cooling_menu():
                                     ("power-saver", "Power Saver"), ("auto", "Automatic")):
                     entries.append((rofi_row("󰂄", f"TLP Mode: {label}", meta=f"tlp {mode}"), ("tlp", mode)))
             entries.append((rofi_row("󰔏", "Live Cooling & Sensors",
-                                     f"{t['fan1']}/{t['fan2']} RPM · CPU {t['cpu_c']} · RTX {t['rtx']}",
+                                     f"{t['fan1']}/{t['fan2']} RPM · CPU {t['cpu_c']} · GPU {t['rtx']}",
                                      meta="sensors status rpm temp"), ("status", None)))
+            if not t["cool_inv"].has_any_sensors:
+                entries.append((rofi_row("󰋼", "No Hardware Sensors Exposed",
+                                         "This system or VM exposes no hwmon temperature or fan channels",
+                                         meta="info unavailable vm"), ("status", None)))
 
             header = (
                 f"<b>CPU</b>  {t['cpu_c']}   <span alpha='40%'>│</span>   "
                 f"<b>Fans</b>  {t['fan1']}/{t['fan2']} RPM   <span alpha='40%'>│</span>   "
                 f"<b>Profile</b>  {html.escape(PP_META.get(t['pp'], (t['pp'], ''))[0])}   <span alpha='40%'>│</span>   "
-                f"<b>RTX</b>  {html.escape(t['rtx'])}"
+                f"<b>GPU</b>  {html.escape(t['rtx'])}"
             )
             idx = select(f"󰜗  {TITLE}", header, [r for r, _ in entries], width=560, max_lines=14)
             if idx is None:
@@ -478,7 +496,9 @@ def main():
         t = telemetry()
         print(f"Profile: {t['pp']} ({PP_META.get(t['pp'], (t['pp'], ''))[0]})")
         print(f"CPU: {t['cpu_c']} | EC: {t['ec_c']} | Fans: {t['fan1']}/{t['fan2']} RPM (pwm {t['pwm1']}/{t['pwm2']})")
-        print(f"Turbo: {t['turbo']} | EPP: {t['epp']} | TLP: {t['tlp']} | RTX: {t['rtx']}")
+        print(f"Turbo: {t['turbo']} | EPP: {t['epp']} | TLP: {t['tlp']} | GPU: {t['rtx']}")
+        if not t["cool_inv"].has_any_sensors:
+            print("Note: No hardware temperature or fan sensors are exposed on this system.")
         return
     if args.action == "set":
         if args.value not in PP_META:

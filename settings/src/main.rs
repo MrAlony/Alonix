@@ -266,7 +266,6 @@ fn run() -> std::io::Result<()> {
         }
         Commands::Update { apply } => {
             if apply {
-                let _lock = FlockGuard::acquire(&paths.lock_file())?;
                 println!("{}", apply_system_updates(&paths)?);
             } else {
                 for src in check_updates() {

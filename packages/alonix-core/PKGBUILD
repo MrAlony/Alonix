@@ -61,11 +61,17 @@ package() {
   ln -s /usr/share/alonix/desktop/helper "${pkgdir}/usr/bin/dusky_desktop_helper"
   install -Dm644 "${ALONIX_SRC_DIR}/integrations/desktop/dusky-desktop-store.desktop" "${pkgdir}/usr/share/applications/dusky-desktop-store.desktop"
 
+  # Shared hardware discovery library
+  install -Dm644 "${ALONIX_SRC_DIR}/integrations/hardware/alonix_hw.py" "${pkgdir}/usr/share/alonix/lib/alonix_hw.py"
+
   # Cooling & Windows/GPU integrations
   install -Dm755 "${ALONIX_SRC_DIR}/integrations/cooling/dusky-cooling" "${pkgdir}/usr/bin/dusky-cooling"
+  ln -s dusky-cooling "${pkgdir}/usr/bin/alonix-cooling"
   install -Dm644 "${ALONIX_SRC_DIR}/integrations/cooling/dusky-cooling.desktop" "${pkgdir}/usr/share/applications/dusky-cooling.desktop"
   install -Dm755 "${ALONIX_SRC_DIR}/integrations/gpu-vm/windows-in-dusky" "${pkgdir}/usr/bin/windows-in-dusky"
+  ln -s windows-in-dusky "${pkgdir}/usr/bin/alonix-windows"
   install -Dm755 "${ALONIX_SRC_DIR}/integrations/gpu-vm/dusky-gpu" "${pkgdir}/usr/bin/dusky-gpu"
+  ln -s dusky-gpu "${pkgdir}/usr/bin/alonix-gpu"
   install -Dm755 "${ALONIX_SRC_DIR}/integrations/gpu-vm/windows-in-dusky-check" "${pkgdir}/usr/bin/windows-in-dusky-check"
   install -Dm644 "${ALONIX_SRC_DIR}/integrations/gpu-vm/windows-in-dusky.desktop" "${pkgdir}/usr/share/applications/windows-in-dusky.desktop"
   install -Dm644 "${ALONIX_SRC_DIR}/integrations/gpu-vm/dusky-gpu-control.desktop" "${pkgdir}/usr/share/applications/dusky-gpu-control.desktop"

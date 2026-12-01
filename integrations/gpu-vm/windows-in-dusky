@@ -18,14 +18,19 @@ import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+sys.path.insert(0, "/usr/share/alonix/lib")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hardware"))
+import alonix_hw
+
 TITLE = "Windows in Alonix"
 GPU_TITLE = "Alonix GPU"
-DOMAIN = "4c4c4544-004e-3810-8048-b8c04f335433"
-VM = "win11-baremetal"
-PCI = Path("/sys/bus/pci/devices/0000:01:00.0")
+DOMAIN = os.environ.get("ALONIX_WINDOWS_DOMAIN", "win11-baremetal")
+VM = os.environ.get("ALONIX_WINDOWS_VM", "win11-baremetal")
+_GPU_INV = alonix_hw.discover_gpus()
+PCI = Path(f"/sys/bus/pci/devices/{_GPU_INV.discrete.pci_addr}") if _GPU_INV.discrete else Path("/sys/bus/pci/devices/none")
 AUDIO = PCI.with_suffix(".1")
 UPSTREAM = Path.home() / "user_scripts/dusky_vm/passthrough/windows/50_win.py"
-RUNTIME = Path(os.environ["XDG_RUNTIME_DIR"])
+RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp"))
 VIEWER = "windows-in-dusky-viewer"
 HOST_LOG = "dusky-rtx-handoff"
 ENV = {**os.environ, "LC_ALL": "C"}
@@ -1972,6 +1977,113 @@ def set_notify_context(action, target=None):
         _NOTIFY_ICON = "computer"
 
 
+def portable_status():
+    inv = alonix_hw.discover_gpus()
+    virt = alonix_hw.discover_virtualization()
+    print(f"GPU Mode: {inv.reason}")
+    for g in inv.gpus:
+        conns = ", ".join(g.connectors) if g.connectors else "none"
+        print(f"  - {g.label} | class={g.pci_class} | render={g.render_node or 'none'} | connectors={conns} | state={g.runtime_status}")
+    print(f"Windows Virtualization: {virt.status} ({virt.detail})")
+
+
+def portable_gpu_menu():
+    inv = alonix_hw.discover_gpus()
+    if inv.can_offload:
+        return gpu_menu()
+
+    primary_lbl = inv.primary.label if inv.primary else "Software Renderer"
+    render_lbl = inv.primary.render_node if (inv.primary and inv.primary.render_node) else "default"
+    conns = ", ".join(inv.primary.connectors) if (inv.primary and inv.primary.connectors) else "none"
+    msg = (
+        f"Detected: <b>{html.escape(primary_lbl)}</b>\n"
+        f"Render node: {html.escape(render_lbl)} · Connectors: {html.escape(conns)}\n"
+        f"{html.escape(inv.reason)}"
+    )
+    rows = [
+        rofi_row("󰍹", "Use Default Renderer", "Launch an application with the active renderer", meta="default launch app"),
+        rofi_row("󰆍", "GPU Diagnostics", "Inspect detected PCI/DRM devices and capabilities", meta="diagnostics doctor status"),
+        rofi_row("󰌍", "Back", "Close Alonix GPU menu", meta="back close"),
+    ]
+    res = alonix_hw.rofi_select(f"󰢮  {GPU_TITLE}", msg, rows, width=600, max_lines=6)
+    if res.status == "cancelled":
+        return
+    if res.status == "error":
+        notify(f"Menu fallback: {res.error}", urgent=True)
+        if shutil.which("kitty"):
+            subprocess.run(["kitty", "--hold", "/usr/bin/windows-in-dusky", "status"])
+        return
+    if res.index == 0:
+        app_cmd = pick_app("Launch with Default Renderer") if "pick_app" in globals() else None
+        if app_cmd:
+            subprocess.Popen(["alonix-run", *app_cmd])
+    elif res.index == 1:
+        if shutil.which("kitty"):
+            subprocess.Popen(["alonix-run", "kitty", "--hold", "/usr/bin/windows-in-dusky", "status"])
+        else:
+            notify(inv.reason)
+
+
+def portable_windows_menu():
+    virt = alonix_hw.discover_virtualization()
+    if virt.status in ("guest_stopped", "guest_running"):
+        return menu()
+
+    msg = f"Virtualization status: <b>{html.escape(virt.status.replace('_', ' ').title())}</b>\n{html.escape(virt.detail)}"
+    if virt.status == "missing_tools":
+        actions = [
+            ("install", rofi_row("󰏖", "Install Virtualization Tools", "Install libvirt, qemu-desktop, and virt-manager via pacman", meta="install libvirt qemu")),
+            ("gpu", rofi_row("󰢮", "Open Linux GPU Controls", "Manage Linux graphics independently of Windows", meta="gpu linux")),
+            ("diag", rofi_row("󰆍", "Diagnostics", "Inspect system GPU and virtualization readiness", meta="diagnostics status")),
+            ("back", rofi_row("󰌍", "Back", "Close menu", meta="back")),
+        ]
+    elif virt.status == "service_stopped":
+        actions = [
+            ("start_svc", rofi_row("󰐊", "Start Libvirt Service", "Enable and start libvirtd.service", meta="start libvirt")),
+            ("gpu", rofi_row("󰢮", "Open Linux GPU Controls", "Manage Linux graphics independently of Windows", meta="gpu linux")),
+            ("back", rofi_row("󰌍", "Back", "Close menu", meta="back")),
+        ]
+    elif virt.status == "permission_denied":
+        actions = [
+            ("perm", rofi_row("󰒃", "Grant Libvirt Group Access", "Add current user to the libvirt group", meta="permission group")),
+            ("back", rofi_row("󰌍", "Back", "Close menu", meta="back")),
+        ]
+    else:  # no_configured_guest
+        actions = []
+        for dom in virt.domains:
+            actions.append((("select", dom), rofi_row("󰍺", f"Use Existing VM: {dom}", "Save as local Alonix Windows VM", meta=f"select {dom}")))
+        actions.append(("gpu", rofi_row("󰢮", "Open Linux GPU Controls", "Manage Linux graphics independently of Windows", meta="gpu linux")))
+        actions.append(("diag", rofi_row("󰆍", "Diagnostics", "Inspect libvirt domains and GPU capabilities", meta="diagnostics status")))
+        actions.append(("back", rofi_row("󰌍", "Back", "Close menu", meta="back")))
+
+    res = alonix_hw.rofi_select(f"󰍺  {TITLE}", msg, [r for _, r in actions], width=620, max_lines=10)
+    if res.status == "cancelled":
+        return
+    if res.status == "error":
+        notify(f"Menu fallback: {res.error}", urgent=True)
+        if shutil.which("kitty"):
+            subprocess.run(["kitty", "--hold", "/usr/bin/windows-in-dusky", "status"])
+        return
+
+    act = actions[res.index][0]
+    if act == "install" and shutil.which("kitty"):
+        subprocess.Popen(["alonix-run", "kitty", "--hold", "sudo", "pacman", "-Syu", "libvirt", "qemu-desktop", "virt-manager"])
+    elif act == "start_svc" and shutil.which("kitty"):
+        subprocess.Popen(["alonix-run", "kitty", "--hold", "sudo", "systemctl", "enable", "--now", "libvirtd"])
+    elif act == "perm" and shutil.which("kitty"):
+        user = os.environ.get("USER", "")
+        subprocess.Popen(["alonix-run", "kitty", "--hold", "sudo", "usermod", "-aG", "libvirt", user])
+    elif act == "gpu":
+        portable_gpu_menu()
+    elif act == "diag" and shutil.which("kitty"):
+        subprocess.Popen(["alonix-run", "kitty", "--hold", "/usr/bin/windows-in-dusky", "status"])
+    elif isinstance(act, tuple) and act[0] == "select":
+        cfg = Path.home() / ".config/alonix/windows-vm.toml"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(f'domain = "{act[1]}"\n', encoding="utf-8")
+        notify(f"Saved local Windows VM assignment: {act[1]}")
+
+
 def main():
     global _NOTIFY_TITLE, _NOTIFY_ICON
     if sys.argv[1:2] == ["app-session"] and len(sys.argv) > 2:
@@ -2004,14 +2116,11 @@ def main():
         else:
             operation(args.action, wait=args.wait)
     elif args.action == "menu":
-        menu()
+        portable_windows_menu()
     elif args.action == "gpu":
-        gpu_menu()
+        portable_gpu_menu()
     elif args.action == "status":
-        print(f"Windows: {domain_state()}\nRTX: {driver(PCI)}\nRTX audio: {driver(AUDIO)}")
-        print(f"RTX state: {rtx_status()}")
-        if apps := gpu_apps():
-            print(f"RTX apps: {app_names(apps)}")
+        portable_status()
     elif args.action == "doctor":
         doctor()
     elif args.action == "perform" and args.target in operations:
