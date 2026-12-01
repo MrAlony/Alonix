@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""
+Alonix Staged Replayable Installer.
+Stages: discover -> storage -> pacstrap -> alonix_pkg -> boot -> first_login
+Checkpoints each stage with postcondition checks so late failures resume without
+re-running destructive partitioning.
+"""
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+STAGES = ["discover", "storage", "pacstrap", "alonix_pkg", "boot", "first_login"]
+
+
+def run(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, check=check, text=True)
+
+
+def input_digest(args: argparse.Namespace) -> str:
+    payload = json.dumps({
+        "disk": args.disk,
+        "repo_url": args.repo_url,
+        "username": args.username,
+        "hostname": args.hostname,
+    }, sort_keys=True)
+    return hashlib.sha256(payload.encode()).hexdigest()[:16]
+
+
+def load_state(state_file: Path) -> dict:
+    if state_file.is_file():
+        return json.loads(state_file.read_text(encoding="utf-8"))
+    return {"completed": [], "timings": {}, "input_digest": ""}
+
+
+def save_state(state_file: Path, state: dict) -> None:
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = state_file.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, state_file)
+
+
+def verify_postcondition(stage: str, args: argparse.Namespace) -> bool:
+    if args.dry_run:
+        return True
+    if stage == "storage":
+        return Path("/mnt/boot").is_mount() and Path("/mnt/home").is_mount()
+    if stage == "pacstrap":
+        return Path("/mnt/usr/bin/pacman").is_file()
+    if stage == "alonix_pkg":
+        return Path("/mnt/usr/bin/alonix").is_file()
+    if stage == "boot":
+        return Path("/mnt/boot/loader/entries/alonix.conf").is_file()
+    return True
+
+
+def execute_stage(stage: str, args: argparse.Namespace) -> None:
+    if args.dry_run:
+        print(f"[dry-run] stage={stage} disk={args.disk} repo={args.repo_url}")
+        return
+
+    if stage == "discover":
+        if not Path(args.disk).exists():
+            raise RuntimeError(f"Target disk {args.disk} does not exist")
+        if not Path("/sys/firmware/efi").exists():
+            raise RuntimeError("UEFI firmware is required for this installer path")
+    elif stage == "storage":
+        run(["wipefs", "-af", args.disk])
+        run(["parted", "-s", args.disk, "mklabel", "gpt",
+             "mkpart", "ESP", "fat32", "1MiB", "513MiB", "set", "1", "esp", "on",
+             "mkpart", "root", "btrfs", "513MiB", "100%"])
+        p1 = f"{args.disk}1" if not args.disk[-1].isdigit() else f"{args.disk}p1"
+        p2 = f"{args.disk}2" if not args.disk[-1].isdigit() else f"{args.disk}p2"
+        run(["mkfs.fat", "-F32", p1])
+        run(["mkfs.btrfs", "-f", p2])
+        run(["mount", p2, "/mnt"])
+        for sub in ("@", "@home", "@snapshots"):
+            run(["btrfs", "subvolume", "create", f"/mnt/{sub}"])
+        run(["umount", "/mnt"])
+        run(["mount", "-o", "noatime,compress=zstd:1,subvol=@", p2, "/mnt"])
+        for d in ("boot", "home", ".snapshots"):
+            Path(f"/mnt/{d}").mkdir(parents=True, exist_ok=True)
+        run(["mount", "-o", "noatime,compress=zstd:1,subvol=@home", p2, "/mnt/home"])
+        run(["mount", "-o", "noatime,compress=zstd:1,subvol=@snapshots", p2, "/mnt/.snapshots"])
+        run(["mount", p1, "/mnt/boot"])
+    elif stage == "pacstrap":
+        pkgs = [
+            "base", "linux", "btrfs-progs", "git", "sudo", "openssh",
+            "qemu-guest-agent", "networkmanager", "hyprland", "kitty",
+            "rofi", "waybar", "pipewire", "wireplumber", "mesa", "seatd", "polkit",
+        ]
+        run(["pacstrap", "-K", "/mnt", *pkgs])
+        fstab = subprocess.check_output(["genfstab", "-U", "/mnt"], text=True)
+        Path("/mnt/etc/fstab").write_text(fstab, encoding="utf-8")
+    elif stage == "alonix_pkg":
+        # Fetch signed repo key and install alonix-core inside /mnt
+        # Write under /mnt/root (not /mnt/tmp, which arch-chroot overmounts with tmpfs)
+        key_url = f"{args.repo_url.rstrip('/')}/alonix-lab.asc"
+        key_host = "/mnt/root/alonix-lab.asc"
+        run(["curl", "-fsSL", key_url, "-o", key_host])
+        fpr = subprocess.check_output(
+            ["gpg", "--show-keys", "--with-colons", key_host],
+            text=True,
+        )
+        key_fpr = next(
+            l.split(":")[9] for l in fpr.splitlines() if l.startswith("fpr:")
+        )
+        run(["arch-chroot", "/mnt", "pacman-key", "--add", "/root/alonix-lab.asc"])
+        run(["arch-chroot", "/mnt", "pacman-key", "--lsign-key", key_fpr])
+        Path(key_host).unlink(missing_ok=True)
+        pconf = Path("/mnt/etc/pacman.conf")
+        txt = pconf.read_text(encoding="utf-8")
+        if "[alonix-lab]" not in txt:
+            txt += f"\n[alonix-lab]\nSigLevel = Required DatabaseOptional\nServer = {args.repo_url}\n"
+            pconf.write_text(txt, encoding="utf-8")
+        run(["arch-chroot", "/mnt", "pacman", "-Syyu", "--noconfirm", "alonix-core"])
+    elif stage == "boot":
+        p2 = f"{args.disk}2" if not args.disk[-1].isdigit() else f"{args.disk}p2"
+        partuuid = subprocess.check_output(["blkid", "-s", "PARTUUID", "-o", "value", p2], text=True).strip()
+        run(["arch-chroot", "/mnt", "bootctl", "install"])
+        Path("/mnt/boot/loader/loader.conf").write_text("default alonix.conf\ntimeout 1\neditor no\n", encoding="utf-8")
+        Path("/mnt/boot/loader/entries/alonix.conf").write_text(
+            f"title   Alonix Linux\nlinux   /vmlinuz-linux\ninitrd  /initramfs-linux.img\n"
+            f"options root=PARTUUID={partuuid} rootflags=subvol=@ rw quiet\n",
+            encoding="utf-8",
+        )
+    elif stage == "first_login":
+        run(["arch-chroot", "/mnt", "bash", "-c",
+             f"echo '{args.hostname}' > /etc/hostname && "
+             f"useradd -m -G wheel,video,render,seat -s /bin/bash {args.username} || true && "
+             f"echo '{args.username} ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/99-{args.username} && "
+             f"chmod 440 /etc/sudoers.d/99-{args.username} && "
+             f"sudo -u {args.username} -H alonix init && "
+             f"systemctl enable NetworkManager sshd seatd"])
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--disk", required=True, help="Target block device (e.g. /dev/vda)")
+    ap.add_argument("--repo-url", required=True, help="Alonix signed repository URL")
+    ap.add_argument("--username", default="alonixuser")
+    ap.add_argument("--hostname", default="alonix-box")
+    ap.add_argument("--state-file", default="/tmp/alonix-install-state.json")
+    ap.add_argument("--resume", action="store_true", help="Resume from last valid checkpoint")
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+
+    state_file = Path(args.state_file)
+    state = load_state(state_file)
+    dig = input_digest(args)
+    if state.get("input_digest") != dig:
+        state = {"completed": [], "timings": {}, "input_digest": dig}
+
+    for stage in STAGES:
+        if args.resume and stage in state["completed"] and verify_postcondition(stage, args):
+            print(f"[resume] skipping completed stage '{stage}' (postcondition verified)")
+            continue
+        t0 = time.monotonic()
+        print(f"==> Running stage: {stage}")
+        execute_stage(stage, args)
+        dt = round(time.monotonic() - t0, 2)
+        if stage not in state["completed"]:
+            state["completed"].append(stage)
+        state["timings"][stage] = dt
+        save_state(state_file, state)
+        print(f"==> Completed stage: {stage} ({dt}s)")
+
+    print("Alonix staged installation complete.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

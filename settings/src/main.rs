@@ -102,6 +102,13 @@ enum Commands {
         #[arg(long)]
         apply: bool,
     },
+    /// Show Alonix version, channel, build revision, and 3-zone profile status
+    Status,
+    /// Generate a read-only, privacy-redacted support report for bug reproduction
+    SupportReport {
+        #[arg(long)]
+        raw: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -278,6 +285,47 @@ fn run() -> std::io::Result<()> {
                     }
                 }
             }
+        }
+        Commands::Status => {
+            let build_info = std::fs::read_to_string(paths.system_dir.join("build-info"))
+                .unwrap_or_else(|_| "ALONIX_VERSION=dev\nALONIX_CHANNEL=local\nALONIX_REVISION=unknown\n".to_string());
+            println!("=== Alonix Build Identity ===");
+            print!("{build_info}");
+            println!("Profile: {}", paths.profile_dir.display());
+            println!("Host ID: {}", paths.machine_id);
+        }
+        Commands::SupportReport { raw } => {
+            let mut report = String::new();
+            report.push_str("=== Alonix Support Report (Read-Only) ===\n");
+            let build_info = std::fs::read_to_string(paths.system_dir.join("build-info"))
+                .unwrap_or_else(|_| "ALONIX_VERSION=dev\nALONIX_CHANNEL=local\n".to_string());
+            report.push_str(&build_info);
+            let boot_mode = if std::path::Path::new("/sys/firmware/efi").exists() { "UEFI" } else { "BIOS" };
+            report.push_str(&format!("Boot Mode: {boot_mode}\n"));
+            if let Ok(os_rel) = std::fs::read_to_string("/etc/os-release") {
+                for line in os_rel.lines().filter(|l| l.starts_with("PRETTY_NAME=") || l.starts_with("ID=")) {
+                    report.push_str(&format!("{line}\n"));
+                }
+            }
+            for (label, bin) in [("GPU/VM", "/usr/bin/windows-in-dusky"), ("Cooling", "/usr/bin/dusky-cooling")] {
+                if std::path::Path::new(bin).exists() {
+                    if let Ok(out) = std::process::Command::new(bin).arg("status").output() {
+                        report.push_str(&format!("--- {label} ---\n"));
+                        report.push_str(&String::from_utf8_lossy(&out.stdout));
+                    }
+                }
+            }
+            if !raw {
+                if let Ok(home) = std::env::var("HOME") {
+                    report = report.replace(&home, "$HOME");
+                }
+                if let Ok(user) = std::env::var("USER") {
+                    if !user.is_empty() {
+                        report = report.replace(&user, "<user>");
+                    }
+                }
+            }
+            print!("{report}");
         }
     }
 

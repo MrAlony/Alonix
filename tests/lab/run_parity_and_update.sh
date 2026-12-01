@@ -4,15 +4,21 @@ export PATH="/usr/bin:${PATH}"
 
 ROOT_DIR="$(cd -- "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 LAB_DIR="${ALONIX_LAB_DIR:-/var/lib/libvirt/images/alonix-lab}"
-BASE_DISK="${LAB_DIR}/alonix-lab-base.qcow2"
-BASE_NVRAM="${LAB_DIR}/alonix-lab-base-VARS.fd"
+BASE_DISK="${ALONIX_BASE_DISK:-${LAB_DIR}/alonix-lab-base.qcow2}"
+BASE_NVRAM="${ALONIX_BASE_NVRAM:-${LAB_DIR}/alonix-lab-base-VARS.fd}"
 REPO_DIR="${LAB_DIR}/repo"
 SSH_KEY="${ROOT_DIR}/tests/lab/.lab_id_ed25519"
 SHOT_DIR="${ROOT_DIR}/tests/lab/screenshots"
-DOMAIN="alonix-lab-parity"
+RUN_ID="$(date +%Y%m%d-%H%M%S)-$$"
+DOMAIN="alonix-test-${RUN_ID}"
 CLONE_DISK="${LAB_DIR}/${DOMAIN}.qcow2"
 CLONE_NVRAM="${LAB_DIR}/${DOMAIN}-VARS.fd"
 REPO_PORT=18080
+
+if [[ "$DOMAIN" == "alonix-lab-parity" ]]; then
+  echo "Refusing to overwrite protected review VM alonix-lab-parity" >&2
+  exit 1
+fi
 
 mkdir -p "$SHOT_DIR"
 
@@ -34,6 +40,7 @@ fi
 rm -f "$CLONE_DISK" "$CLONE_NVRAM"
 qemu-img create -f qcow2 -b "$BASE_DISK" -F qcow2 "$CLONE_DISK"
 cp "$BASE_NVRAM" "$CLONE_NVRAM"
+chmod 644 "$CLONE_NVRAM"
 
 virt-install \
   --name "$DOMAIN" \
