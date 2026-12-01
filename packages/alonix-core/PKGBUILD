@@ -1,0 +1,37 @@
+# Maintainer: Akarsh <alonix>
+pkgname=alonix-core
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Alonix core settings manager, 3-zone ownership engine, and desktop defaults"
+arch=('x86_64')
+url="https://github.com/akarsh/alonix"
+license=('MIT')
+depends=('git' 'systemd' 'glibc')
+makedepends=('cargo')
+provides=('alonix')
+source=()
+
+build() {
+  cd "${ALONIX_SRC_DIR}/settings"
+  cargo build --release --locked
+  cd "${ALONIX_SRC_DIR}/integrations/spotlight-rs"
+  CARGO_TARGET_DIR="${srcdir}/spotlight-target" RUSTFLAGS="" cargo build --release --locked
+}
+
+package() {
+  install -Dm755 "${ALONIX_SRC_DIR}/settings/target/release/alonix" "${pkgdir}/usr/bin/alonix"
+  install -Dm755 "${srcdir}/spotlight-target/release/dusky_spotlight" "${pkgdir}/usr/bin/alonix-spotlight"
+  ln -s alonix-spotlight "${pkgdir}/usr/bin/dusky_spotlight"
+  install -Dm755 "${ALONIX_SRC_DIR}/desktop/bin/alonix-run" "${pkgdir}/usr/bin/alonix-run"
+  ln -s alonix-run "${pkgdir}/usr/bin/dusky-run"
+
+  install -Dm644 "${ALONIX_SRC_DIR}/desktop/defaults/kitty.toml" "${pkgdir}/usr/share/alonix/defaults/kitty.toml"
+  install -Dm644 "${ALONIX_SRC_DIR}/desktop/defaults/hyprland.toml" "${pkgdir}/usr/share/alonix/defaults/hyprland.toml"
+  install -Dm644 "${ALONIX_SRC_DIR}/desktop/hypr/edit_here/hyprland.lua" "${pkgdir}/usr/share/alonix/hypr/edit_here/hyprland.lua"
+
+  install -Dm644 "${ALONIX_SRC_DIR}/packs/midnight-ember/pack.toml" "${pkgdir}/usr/share/alonix/packs/midnight-ember/pack.toml"
+  install -Dm644 "${ALONIX_SRC_DIR}/packs/midnight-ember/settings/kitty.toml" "${pkgdir}/usr/share/alonix/packs/midnight-ember/settings/kitty.toml"
+
+  install -Dm644 "${ALONIX_SRC_DIR}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 "${ALONIX_SRC_DIR}/NOTICE" "${pkgdir}/usr/share/licenses/${pkgname}/NOTICE"
+}

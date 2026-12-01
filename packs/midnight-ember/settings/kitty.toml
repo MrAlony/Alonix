@@ -1,0 +1,5 @@
+background = "#181312"
+foreground = "#f2e5d7"
+cursor = "#ff9e64"
+selection_background = "#3d2c26"
+selection_foreground = "#f2e5d7"

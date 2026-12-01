@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# alonix-run -- launch a command inside a transient, oomd-classified user scope.
+# Derived from Dusky's dusky-run (MIT License).
+set -euo pipefail
+
+usage() {
+  cat >&2 <<'EOF'
+usage: alonix-run [--session|--background] [--] <cmd> [args...]
+
+  (default)      app.slice        oom_score_adj=200  preference=none
+  --session      session.slice    oom_score_adj=100  preference=avoid
+  --background   background.slice oom_score_adj=300  preference=none
+
+env: ALONIX_GRACE_SEC=<int> (or DUSKY_GRACE_SEC)
+EOF
+  exit 1
+}
+
+[[ $# -gt 0 ]] || usage
+
+slice="app.slice"
+score=200
+preference="none"
+
+case "${1-}" in
+  --session)    slice="session.slice"; score=100; preference="avoid"; shift ;;
+  --background) slice="background.slice"; score=300; preference="none"; shift ;;
+  -h|--help)    usage ;;
+esac
+[[ "${1-}" == "--" ]] && shift
+[[ $# -gt 0 ]] || usage
+
+raw_name="${1##*/}"
+case "$raw_name" in
+  waybar|mako|swaync|hypridle|hyprpaper|awww-daemon|wpaperd|hyprpolkitagent)
+    slice="session.slice"
+    score=100
+    preference="avoid"
+    ;;
+esac
+
+if ! command -v -- "$1" >/dev/null 2>&1 && [[ ! -x "$1" ]]; then
+  echo "alonix-run: command not found: $1" >&2
+  exit 127
+fi
+
+if ! printf '%d\n' "$score" > /proc/self/oom_score_adj 2>/dev/null; then
+  echo "alonix-run: warning: cannot set oom_score_adj to $score" >&2
+fi
+
+app_name="$(printf '%s' "$raw_name" | tr -cd 'a-zA-Z0-9_.-')"
+app_name="${app_name:-app}"
+app_name="${app_name:0:64}"
+unit="app-${app_name}-$$-${RANDOM}${RANDOM}"
+
+exec systemd-run --user --scope --slice="$slice" --unit="$unit" --collect --quiet --expand-environment=no \
+  --property=OOMPolicy=continue \
+  --property="ManagedOOMPreference=${preference}" \
+  --property=MemoryAccounting=yes \
+  -- "$@"

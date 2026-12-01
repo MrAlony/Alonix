@@ -1,0 +1,6 @@
+background = "#11111b"
+foreground = "#cdd6f4"
+cursor = "#f5e0dc"
+selection_background = "#585b70"
+selection_foreground = "#cdd6f4"
+background_opacity = "0.92"

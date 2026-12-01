@@ -1,0 +1,23 @@
+[package]
+name = "alonix"
+version = "0.1.0"
+edition = "2024"
+authors = ["Akarsh <alonix>"]
+license = "MIT"
+description = "Alonix 3-zone settings, My Alonix Git history, pack manager, and update orchestrator."
+
+[[bin]]
+name = "alonix"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+panic = "abort"
+strip = true

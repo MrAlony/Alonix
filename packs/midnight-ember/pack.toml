@@ -1,0 +1,9 @@
+id = "midnight-ember"
+version = "0.1.0"
+author = "Alonix"
+license = "MIT"
+required_alonix = ">=0.1.0"
+data_only = true
+settings_affected = ["kitty"]
+dependencies = []
+description = "Warm dark amber & obsidian palette for Kitty."

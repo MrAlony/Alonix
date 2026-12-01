@@ -1,0 +1,19 @@
+Alonix Attribution and Provenance Notice
+
+Alonix is an Arch Linux-based desktop distribution derived from Dusky
+(https://github.com/dusklinux/dusky), licensed under the MIT License
+(Copyright (c) 2026 dusklinux, dusky).
+
+Upstream Pinned Baseline:
+- Repository: https://github.com/dusklinux/dusky
+- Baseline Commit: a1c03f10d35da2f48f5d3a3d1eccff870213d6ae
+- Earlier Host Observation: 0bb01a8091c8bc68cb429038f20f4d76919d9e61
+
+Alonix retains Dusky's architectural principles:
+- Zero-resident-daemon design and on-demand Rust tooling
+- UWSM session orchestration and transient systemd user scopes (alonix-run / dusky-run)
+- Hyprland Lua modular configuration with update-immune edit_here overlays
+- BTRFS subvolume isolation with ZSTD compression and ZRAM tuning
+
+Original Alonix additions and integrations are Copyright (c) 2026 Akarsh.
+Third-party packages remain governed by their respective upstream licenses.

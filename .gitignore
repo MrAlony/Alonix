@@ -1,0 +1,6 @@
+target/
+*.pkg.tar.zst
+*.sig
+.lab_id_ed25519*
+tests/lab/logs/
+tests/lab/screenshots/

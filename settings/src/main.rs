@@ -1,0 +1,334 @@
+mod adapters;
+mod fs_atomic;
+mod git_profile;
+mod packs;
+mod updater;
+mod zones;
+
+use adapters::{
+    load_kv_toml, machine_override_path, personal_override_path, render_target, resolve_target,
+    save_kv_toml, validate_target, SUPPORTED_TARGETS,
+};
+use clap::{Parser, Subcommand};
+use fs_atomic::FlockGuard;
+use git_profile::{
+    commit_profile, init_profile, profile_diff, profile_history, restore_profile, sync_profile,
+};
+use packs::{apply_pack, disable_pack, export_clean_pack, list_packs};
+use std::path::PathBuf;
+use updater::{apply_system_updates, check_updates};
+use zones::{AlonixPaths, ProfileState};
+
+#[derive(Parser)]
+#[command(name = "alonix", version, about = "Alonix 3-zone settings, My Alonix Git history, and pack manager")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Initialize My Alonix profile repository
+    Init,
+    /// Show effective value, owning zone, and pack conflicts ("Why this value?")
+    Why {
+        target: String,
+        key: Option<String>,
+    },
+    /// Set a personal or machine override in My Alonix and render target
+    Set {
+        target: String,
+        key: String,
+        value: String,
+        #[arg(long)]
+        machine: bool,
+    },
+    /// Remove a personal or machine override ("Use default")
+    Unset {
+        target: String,
+        key: String,
+        #[arg(long)]
+        machine: bool,
+    },
+    /// Render managed configuration files from 3-zone state
+    Render {
+        target: Option<String>,
+    },
+    /// Commit current My Alonix changes to local Git history
+    Commit {
+        #[arg(short, long)]
+        message: String,
+    },
+    /// Show My Alonix commit history
+    History {
+        #[arg(short = 'n', long, default_value_t = 15)]
+        count: usize,
+    },
+    /// Show uncommitted diff in My Alonix
+    Diff,
+    /// Restore My Alonix from a Git revision
+    Restore {
+        rev: String,
+        #[arg(long)]
+        target: Option<String>,
+    },
+    /// Preview or push My Alonix to a private Git remote
+    Sync {
+        #[arg(long)]
+        remote: Option<String>,
+        #[arg(long)]
+        confirm_push: bool,
+    },
+    /// Manage customization packs
+    Pack {
+        #[command(subcommand)]
+        action: PackCommands,
+    },
+    /// Export a clean, shareable data-only pack with fresh Git history
+    Export {
+        #[arg(long)]
+        pack_id: String,
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value = "Alonix Contributor")]
+        author: String,
+    },
+    /// Check or apply updates from Arch, Alonix, and optional third-party sources
+    Update {
+        #[arg(long)]
+        apply: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum PackCommands {
+    Apply { path: PathBuf },
+    Disable { id: String },
+    Remove { id: String },
+    List,
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("alonix error: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> std::io::Result<()> {
+    let cli = Cli::parse();
+    let paths = AlonixPaths::discover()?;
+
+    match cli.command {
+        Commands::Init => {
+            let _lock = FlockGuard::acquire(&paths.lock_file())?;
+            init_profile(&paths)?;
+            println!("Initialized My Alonix at {}", paths.profile_dir.display());
+        }
+        Commands::Why { target, key } => {
+            let state = ProfileState::load(&paths.profile_state_file())?;
+            let resolved = resolve_target(&paths, &state, &target)?;
+            if let Some(k) = key {
+                if let Some(rv) = resolved.get(&k) {
+                    println!("{} = {}  [owner: {}]", rv.key, rv.value, rv.owner);
+                    if !rv.conflicting_packs.is_empty() {
+                        println!("  conflicting packs: {}", rv.conflicting_packs.join(", "));
+                    }
+                } else {
+                    println!("{k}: <unset> (App-managed or default)");
+                }
+            } else {
+                for rv in resolved.values() {
+                    println!("{} = {}  [owner: {}]", rv.key, rv.value, rv.owner);
+                }
+            }
+        }
+        Commands::Set {
+            target,
+            key,
+            value,
+            machine,
+        } => {
+            validate_target(&target)?;
+            let _lock = FlockGuard::acquire(&paths.lock_file())?;
+            init_profile(&paths)?;
+
+            let file = if machine {
+                machine_override_path(&paths, &target)
+            } else {
+                personal_override_path(&paths, &target)
+            };
+            let mut map = load_kv_toml(&file)?;
+            map.insert(key.clone(), value.clone());
+            save_kv_toml(&file, &map)?;
+
+            let mut state = ProfileState::load(&paths.profile_state_file())?;
+            let out = render_target(&paths, &mut state, &target)?;
+            state.save(&paths.profile_state_file())?;
+            println!("Set {target}.{key} = {value} -> rendered {}", out.display());
+        }
+        Commands::Unset {
+            target,
+            key,
+            machine,
+        } => {
+            validate_target(&target)?;
+            let _lock = FlockGuard::acquire(&paths.lock_file())?;
+            init_profile(&paths)?;
+
+            let file = if machine {
+                machine_override_path(&paths, &target)
+            } else {
+                personal_override_path(&paths, &target)
+            };
+            let mut map = load_kv_toml(&file)?;
+            map.remove(&key);
+            save_kv_toml(&file, &map)?;
+
+            let mut state = ProfileState::load(&paths.profile_state_file())?;
+            let out = render_target(&paths, &mut state, &target)?;
+            state.save(&paths.profile_state_file())?;
+            println!("Unset {target}.{key} -> rendered {}", out.display());
+        }
+        Commands::Render { target } => {
+            let _lock = FlockGuard::acquire(&paths.lock_file())?;
+            let mut state = ProfileState::load(&paths.profile_state_file())?;
+            if let Some(t) = target {
+                let out = render_target(&paths, &mut state, &t)?;
+                println!("Rendered {}", out.display());
+            } else {
+                for t in SUPPORTED_TARGETS {
+                    let out = render_target(&paths, &mut state, t)?;
+                    println!("Rendered {}", out.display());
+                }
+            }
+            state.save(&paths.profile_state_file())?;
+        }
+        Commands::Commit { message } => {
+            let _lock = FlockGuard::acquire(&paths.lock_file())?;
+            println!("{}", commit_profile(&paths, &message)?);
+        }
+        Commands::History { count } => {
+            print!("{}", profile_history(&paths, count)?);
+        }
+        Commands::Diff => {
+            print!("{}", profile_diff(&paths)?);
+        }
+        Commands::Restore { rev, target } => {
+            let _lock = FlockGuard::acquire(&paths.lock_file())?;
+            println!("{}", restore_profile(&paths, &rev, target.as_deref())?);
+        }
+        Commands::Sync {
+            remote,
+            confirm_push,
+        } => {
+            let _lock = FlockGuard::acquire(&paths.lock_file())?;
+            println!("{}", sync_profile(&paths, remote.as_deref(), confirm_push)?);
+        }
+        Commands::Pack { action } => {
+            let _lock = FlockGuard::acquire(&paths.lock_file())?;
+            init_profile(&paths)?;
+            match action {
+                PackCommands::Apply { path } => println!("{}", apply_pack(&paths, &path)?),
+                PackCommands::Disable { id } => println!("{}", disable_pack(&paths, &id, false)?),
+                PackCommands::Remove { id } => println!("{}", disable_pack(&paths, &id, true)?),
+                PackCommands::List => {
+                    for (m, enabled) in list_packs(&paths)? {
+                        let status = if enabled { "enabled" } else { "disabled" };
+                        println!("{} v{} [{}] - {}", m.id, m.version, status, m.description);
+                    }
+                }
+            }
+        }
+        Commands::Export {
+            pack_id,
+            target,
+            out,
+            author,
+        } => {
+            let diff = export_clean_pack(&paths, &pack_id, &target, &out, &author)?;
+            println!("Exported clean pack '{pack_id}' to {}", out.display());
+            println!("{diff}");
+        }
+        Commands::Update { apply } => {
+            if apply {
+                let _lock = FlockGuard::acquire(&paths.lock_file())?;
+                println!("{}", apply_system_updates(&paths)?);
+            } else {
+                for src in check_updates() {
+                    println!(
+                        "[{}] available={} | {}",
+                        src.origin, src.available, src.detail
+                    );
+                    for pkg in src.packages {
+                        println!("  - {pkg}");
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_test_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("alonix_test_{name}_{nanos}"))
+    }
+
+    #[test]
+    fn test_precedence_and_clean_export() {
+        let root = temp_test_dir("precedence");
+        let paths = AlonixPaths {
+            system_dir: root.join("sys"),
+            profile_dir: root.join("profile"),
+            data_dir: root.join("data"),
+            config_dir: root.join("config"),
+            machine_id: "testbox".to_string(),
+        };
+
+        // System default
+        let mut sys_kitty = std::collections::BTreeMap::new();
+        sys_kitty.insert("background".to_string(), "#11111b".to_string());
+        sys_kitty.insert("foreground".to_string(), "#cdd6f4".to_string());
+        save_kv_toml(&adapters::system_default_path(&paths, "kitty"), &sys_kitty).unwrap();
+
+        // Init profile & set personal override
+        init_profile(&paths).unwrap();
+        let mut personal_kitty = std::collections::BTreeMap::new();
+        personal_kitty.insert("background".to_string(), "#1e1e2e".to_string());
+        save_kv_toml(&personal_override_path(&paths, "kitty"), &personal_kitty).unwrap();
+
+        // Plant a private marker in hyprland personal overrides to prove clean export split
+        let mut personal_hypr = std::collections::BTreeMap::new();
+        personal_hypr.insert("bind.SUPER+T".to_string(), "/home/secret/private_script".to_string());
+        save_kv_toml(&personal_override_path(&paths, "hyprland"), &personal_hypr).unwrap();
+        commit_profile(&paths, "Personal kitty + private hyprland").unwrap();
+
+        let state = ProfileState::load(&paths.profile_state_file()).unwrap();
+        let resolved = resolve_target(&paths, &state, "kitty").unwrap();
+        assert_eq!(resolved["background"].value, "#1e1e2e");
+        assert_eq!(resolved["background"].owner, zones::Zone::MyAlonixPersonal);
+        assert_eq!(resolved["foreground"].value, "#cdd6f4");
+        assert_eq!(resolved["foreground"].owner, zones::Zone::AlonixSystem);
+
+        // Export just kitty theme
+        let export_dir = root.join("exported-pack");
+        let diff = export_clean_pack(&paths, "ember-kitty", "kitty", &export_dir, "TestUser").unwrap();
+        assert!(diff.contains("#1e1e2e"));
+        assert!(!diff.contains("/home/secret/private_script"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
