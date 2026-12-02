@@ -406,7 +406,7 @@ def execute_stage(stage: str, args: argparse.Namespace, state: dict) -> None:
             )
     elif stage == "pacstrap":
         pkgs = [
-            "base", "linux", "btrfs-progs", "git", "sudo", "openssh",
+            "base", "linux", "btrfs-progs", "efibootmgr", "git", "sudo", "openssh",
             "qemu-guest-agent", "networkmanager", "hyprland", "kitty",
             "rofi", "waybar", "pipewire", "wireplumber", "mesa", "seatd", "polkit",
         ]
