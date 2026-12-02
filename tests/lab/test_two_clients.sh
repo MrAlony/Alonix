@@ -122,26 +122,30 @@ PID_B=$!
 wait "$PID_A" "$PID_B"
 
 echo "=== 2. Clean build from committed source -> candidate -> promote stable ==="
-"${ROOT_DIR}/packages/publish-repo.sh" clean-release candidate 0.6.0 3
+"${ROOT_DIR}/packages/publish-repo.sh" clean-release candidate 0.7.0 1
+CAND_SHA="$(python3 -c "import json; print(json.load(open('${CHANNELS_ROOT}/candidate/current/manifest.json'))['sha256'])")"
 OLD_STABLE_GEN="$(readlink "${CHANNELS_ROOT}/stable/current")"
-# Simulate client fetching old DB right before promotion
+OLD_PKG="$(python3 -c "import json; print(json.load(open('${CHANNELS_ROOT}/stable/${OLD_STABLE_GEN}/manifest.json'))['package'])")"
+
+# Simulate in-flight client caching old DB from its UNCHANGED configured URL before promotion
 curl -fsSL "http://192.168.122.1:18095/stable/current/alonix-lab.db" -o /tmp/old-alonix-lab.db
 "${ROOT_DIR}/packages/publish-repo.sh" promote candidate stable
-# Verify old generation's package is still reachable after promotion
-OLD_PKG="$(python3 -c "import json; print(json.load(open('${CHANNELS_ROOT}/stable/${OLD_STABLE_GEN}/manifest.json'))['package'])")"
-curl -fsSI "http://192.168.122.1:18095/stable/${OLD_STABLE_GEN}/${OLD_PKG}" | head -n 1
+
+# Now fetch old package + .sig through the client's UNCHANGED configured stable/current URL!
+curl -fsSI "http://192.168.122.1:18095/stable/current/${OLD_PKG}" | grep -q '200 OK'
+curl -fsSI "http://192.168.122.1:18095/stable/current/${OLD_PKG}.sig" | grep -q '200 OK'
 rm -f /tmp/old-alonix-lab.db
 
-echo "=== 3. Update online client C1 (ordinary pacman -Syu) ==="
+echo "=== 3. Update online client C1 (ordinary pacman -Syu) & assert exact version ==="
 ssh -i "$SSH_KEY" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "tester@${IP1}" "bash -s" <<'EOF'
 set -euo pipefail
 sudo pacman -Syu --noconfirm
 sudo -u client1 HOME=/home/client1 alonix sync-system
 sudo -u client1 HOME=/home/client1 alonix status
-pacman -Q alonix-core
+test "$(pacman -Q alonix-core)" = "alonix-core 0.7.0-1"
 EOF
 
-echo "=== 4. Bring offline client C2 back online and catch up via alonix update --apply ==="
+echo "=== 4. Bring offline client C2 back online, catch up via alonix update --apply & assert exact version ==="
 virsh start "$C2"
 IP2="$(wait_ip "$C2")"
 wait_ssh tester "$IP2"
@@ -149,7 +153,9 @@ ssh -i "$SSH_KEY" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHosts
 set -euo pipefail
 sudo -u client2 HOME=/home/client2 alonix update --apply
 sudo -u client2 HOME=/home/client2 alonix status
-pacman -Q alonix-core
+test "$(pacman -Q alonix-core)" = "alonix-core 0.7.0-1"
 EOF
+STABLE_SHA="$(python3 -c "import json; print(json.load(open('${CHANNELS_ROOT}/stable/current/manifest.json'))['sha256'])")"
+test "$CAND_SHA" = "$STABLE_SHA"
 
 echo "TWO_CLIENT_DELIVERY_PASSED"

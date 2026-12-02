@@ -56,18 +56,22 @@ def find_disk(devices: list[dict], disk_path: str) -> dict | None:
     return None
 
 
-def find_part(devices: list[dict], ident: str) -> dict | None:
+def find_part_on_disk(disk: dict, ident: str) -> dict | None:
     ident_low = ident.lower()
-    for d in devices:
-        for ch in d.get("children", []) or []:
-            if (
-                ch.get("path") == ident
-                or (ch.get("partuuid") or "").lower() == ident_low
-                or (ch.get("uuid") or "").lower() == ident_low
-                or (ch.get("label") or "").lower() == ident_low
-            ):
-                return ch
-    return None
+    matches = []
+    for ch in disk.get("children", []) or []:
+        if (
+            ch.get("path") == ident
+            or (ch.get("partuuid") or "").lower() == ident_low
+            or (ch.get("uuid") or "").lower() == ident_low
+            or (ch.get("label") or "").lower() == ident_low
+        ):
+            matches.append(ch)
+    if len(matches) > 1:
+        raise RuntimeError(
+            f"SAFETY STOP: ambiguous partition identifier '{ident}' matched {len(matches)} partitions on {disk['path']}"
+        )
+    return matches[0] if matches else None
 
 
 def disk_identity(disk: dict) -> str:
@@ -77,12 +81,16 @@ def disk_identity(disk: dict) -> str:
     return hashlib.sha256(f"{wwn}|{serial}|{size}".encode()).hexdigest()[:16]
 
 
-def btrfs_multi_members() -> dict[str, list[str]]:
+def btrfs_multi_members(require_btrfs: bool = False) -> dict[str, list[str]]:
     """Return map of btrfs UUID -> list of member device paths."""
     members: dict[str, list[str]] = {}
     if not shutil.which("btrfs"):
+        if require_btrfs:
+            raise RuntimeError("SAFETY STOP: 'btrfs' tool missing; cannot verify multi-device Btrfs membership")
         return members
     proc = subprocess.run(["btrfs", "filesystem", "show"], capture_output=True, text=True)
+    if proc.returncode != 0 and require_btrfs:
+        raise RuntimeError(f"SAFETY STOP: 'btrfs filesystem show' failed: {proc.stderr.strip()}")
     cur_uuid = None
     for line in proc.stdout.splitlines():
         m_uuid = re.search(r"uuid:\s*([0-9a-f-]+)", line, re.I)
@@ -185,15 +193,15 @@ def verify_postcondition(stage: str, args: argparse.Namespace, state: dict) -> b
         disk = find_disk(devices, args.disk)
         return disk is not None and disk_identity(disk) == plan.get("disk_id")
     if stage == "storage":
-        if not (Path("/mnt/boot").is_mount() and Path("/mnt/home").is_mount()):
+        if not (Path("/mnt/efi").is_mount() and Path("/mnt/home").is_mount()):
             return False
         root_uuid = mount_uuid_for("/mnt")
-        efi_uuid = mount_uuid_for("/mnt/boot")
+        efi_uuid = mount_uuid_for("/mnt/efi")
         if plan.get("target_fs_uuid") and root_uuid != plan["target_fs_uuid"]:
             print(f"SAFETY STOP: /mnt UUID ({root_uuid}) != expected ({plan['target_fs_uuid']})", file=sys.stderr)
             return False
         if plan.get("efi_fs_uuid") and efi_uuid != plan["efi_fs_uuid"]:
-            print(f"SAFETY STOP: /mnt/boot UUID ({efi_uuid}) != expected ({plan['efi_fs_uuid']})", file=sys.stderr)
+            print(f"SAFETY STOP: /mnt/efi UUID ({efi_uuid}) != expected ({plan['efi_fs_uuid']})", file=sys.stderr)
             return False
         return True
     if stage == "pacstrap":
@@ -201,7 +209,11 @@ def verify_postcondition(stage: str, args: argparse.Namespace, state: dict) -> b
     if stage == "alonix_pkg":
         return Path("/mnt/usr/bin/alonix").is_file()
     if stage == "boot":
-        return Path("/mnt/boot/loader/entries/alonix.conf").is_file()
+        return (
+            Path("/mnt/efi/loader/entries/alonix.conf").is_file()
+            and Path("/mnt/efi/EFI/alonix/vmlinuz-linux").is_file()
+            and Path("/mnt/efi/EFI/alonix/initramfs-linux.img").is_file()
+        )
     return True
 
 
@@ -213,8 +225,9 @@ def build_plan(args: argparse.Namespace) -> dict:
     if not Path("/sys/firmware/efi").exists():
         raise RuntimeError("UEFI firmware is required for this installer path")
 
-    btrfs_members = btrfs_multi_members()
     children = disk.get("children", []) or []
+    has_btrfs = any((ch.get("fstype") or "").lower() == "btrfs" for ch in children)
+    btrfs_members = btrfs_multi_members(require_btrfs=has_btrfs)
     did = disk_identity(disk)
 
     if args.mode == "whole-disk-erase":
@@ -250,9 +263,9 @@ def build_plan(args: argparse.Namespace) -> dict:
             "btrfs_multi": multi,
         })
 
-    efi_p = find_part(devices, args.efi_part) if args.efi_part else None
+    efi_p = find_part_on_disk(disk, args.efi_part) if args.efi_part else None
     if not efi_p:
-        raise RuntimeError("Side-by-side mode requires --efi-part <dev|PARTUUID> pointing to the target ESP")
+        raise RuntimeError(f"Side-by-side mode requires --efi-part <dev|PARTUUID> on {args.disk}")
     if (efi_p.get("fstype") or "").lower() != "vfat":
         raise RuntimeError(f"EFI partition {efi_p['path']} is not vfat (found {efi_p.get('fstype')})")
 
@@ -260,9 +273,11 @@ def build_plan(args: argparse.Namespace) -> dict:
     create_from_free = False
     free_region = None
     if args.target_part:
-        target_part = find_part(devices, args.target_part)
+        target_part = find_part_on_disk(disk, args.target_part)
         if not target_part:
-            raise RuntimeError(f"Target partition {args.target_part} not found")
+            raise RuntimeError(f"Target partition {args.target_part} not found on {args.disk}")
+        if target_part["path"] == efi_p["path"]:
+            raise RuntimeError(f"SAFETY STOP: target partition and EFI partition cannot be the same ({target_part['path']})")
         if any(target_part.get("mountpoints") or []):
             raise RuntimeError(f"SAFETY STOP: target partition {target_part['path']} is currently mounted!")
         tuuid = target_part.get("uuid") or ""
@@ -378,11 +393,17 @@ def execute_stage(stage: str, args: argparse.Namespace, state: dict) -> None:
             run(["btrfs", "subvolume", "create", f"/mnt/{sub}"])
         run(["umount", "/mnt"])
         run(["mount", "-o", "noatime,compress=zstd:1,subvol=@", p2, "/mnt"])
-        for d in ("boot", "home", ".snapshots"):
+        for d in ("efi", "home", ".snapshots"):
             Path(f"/mnt/{d}").mkdir(parents=True, exist_ok=True)
         run(["mount", "-o", "noatime,compress=zstd:1,subvol=@home", p2, "/mnt/home"])
         run(["mount", "-o", "noatime,compress=zstd:1,subvol=@snapshots", p2, "/mnt/.snapshots"])
-        run(["mount", p1, "/mnt/boot"])
+        run(["mount", p1, "/mnt/efi"])
+        st = os.statvfs("/mnt/efi")
+        free_mib = (st.f_bavail * st.f_frsize) / (1024 * 1024)
+        if free_mib < 150:
+            raise RuntimeError(
+                f"SAFETY STOP: ESP {p1} has only {free_mib:.1f} MiB free; >= 150 MiB required for Alonix kernel + upgrade headroom"
+            )
     elif stage == "pacstrap":
         pkgs = [
             "base", "linux", "btrfs-progs", "git", "sudo", "openssh",
@@ -420,24 +441,23 @@ def execute_stage(stage: str, args: argparse.Namespace, state: dict) -> None:
         run(["arch-chroot", "/mnt", "pacman", "-Syyu", "--noconfirm", "alonix-core"])
     elif stage == "boot":
         partuuid = plan["target_partuuid"]
-        if not Path("/mnt/boot/EFI/systemd/systemd-bootx64.efi").is_file():
-            run(["arch-chroot", "/mnt", "bootctl", "--esp-path=/boot", "install", "--no-variables"])
-        entries_dir = Path("/mnt/boot/loader/entries")
+        if not Path("/mnt/efi/EFI/systemd/systemd-bootx64.efi").is_file():
+            run(["arch-chroot", "/mnt", "bootctl", "--esp-path=/efi", "install", "--no-variables"])
+        entries_dir = Path("/mnt/efi/loader/entries")
         entries_dir.mkdir(parents=True, exist_ok=True)
-        loader_conf = Path("/mnt/boot/loader/loader.conf")
+        loader_conf = Path("/mnt/efi/loader/loader.conf")
+        # Preserve existing default boot choice on shared ESP!
         if not loader_conf.is_file():
             loader_conf.write_text("default alonix.conf\ntimeout 3\n", encoding="utf-8")
-        else:
-            ltxt = loader_conf.read_text(encoding="utf-8")
-            if re.search(r"^default\s+", ltxt, re.M):
-                ltxt = re.sub(r"^default\s+.*", "default alonix.conf", ltxt, flags=re.M)
-            else:
-                ltxt = "default alonix.conf\n" + ltxt
-            loader_conf.write_text(ltxt, encoding="utf-8")
+
+        # Enable durable /efi/EFI/alonix kernel/initramfs sync (never touches ESP root /vmlinuz-linux)
+        Path("/mnt/etc/alonix-esp-sync").write_text("enabled=1\n", encoding="utf-8")
+        run(["arch-chroot", "/mnt", "alonix-esp-sync"])
+
         (entries_dir / "alonix.conf").write_text(
             f"title   Alonix Linux\n"
-            f"linux   /vmlinuz-linux\n"
-            f"initrd  /initramfs-linux.img\n"
+            f"linux   /EFI/alonix/vmlinuz-linux\n"
+            f"initrd  /EFI/alonix/initramfs-linux.img\n"
             f"options root=PARTUUID={partuuid} rootflags=subvol=@ rw quiet\n",
             encoding="utf-8",
         )

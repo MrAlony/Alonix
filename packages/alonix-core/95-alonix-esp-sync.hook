@@ -1,0 +1,13 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = linux
+Target = linux-lts
+Target = mkinitcpio
+Target = alonix-core
+
+[Action]
+Description = Syncing Alonix kernel and initramfs to /efi/EFI/alonix...
+When = PostTransaction
+Exec = /usr/bin/alonix-esp-sync

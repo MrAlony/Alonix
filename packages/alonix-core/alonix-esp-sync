@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Sync Alonix's own kernel and initramfs from /boot (inside Alonix's root)
+# to /efi/EFI/alonix/ so a shared ESP's root (/vmlinuz-linux, /initramfs-linux.img)
+# belonging to another OS (e.g. Dusky) is never overwritten.
+
+ESP_MOUNT="${ALONIX_ESP_MOUNT:-/efi}"
+DEST_DIR="${ESP_MOUNT}/EFI/alonix"
+
+if [[ ! -d "$DEST_DIR" ]] && [[ ! -f /etc/alonix-esp-sync ]]; then
+  exit 0
+fi
+
+mkdir -p "$DEST_DIR"
+for f in /boot/vmlinuz-* /boot/initramfs-*.img; do
+  [[ -f "$f" ]] || continue
+  cp -f "$f" "${DEST_DIR}/$(basename "$f")"
+done

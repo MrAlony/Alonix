@@ -72,14 +72,15 @@ fi
 sudo pacman -Syyu --noconfirm alonix-core rsync sqlite
 chmod +x /tmp/alonix-migrate
 
-sudo useradd -m -s /bin/bash legacyuser
-sudo useradd -m -s /bin/bash migrateduser
+sudo useradd -m -u 1500 -s /bin/bash legacyuser
+sudo useradd -m -u 1600 -s /bin/bash migrateduser
 
 sudo -u legacyuser HOME=/home/legacyuser bash -s <<'LEOF'
 set -euo pipefail
-mkdir -p ~/dusky ~/Projects/app1 ~/.mozilla/firefox/default ~/.ssh ~/.local/share/keyrings ~/Downloads ~/Documents
+mkdir -p ~/dusky ~/Projects/app1 ~/.mozilla/firefox/default ~/.var/app/com.example.App/config ~/.ssh ~/.local/share/keyrings ~/Downloads ~/Documents
 echo "LEGACY_DUSKY" > ~/dusky/README.md
 echo "#!/bin/sh" > ~/fix_dusky_hardware.sh
+echo "FLATPAK_APP_DATA=1" > ~/.var/app/com.example.App/config/prefs.conf
 
 git -C ~/Projects/app1 init -q
 git -C ~/Projects/app1 config user.email "dev@alonix.local"
@@ -106,20 +107,23 @@ sudo -u legacyuser HOME=/home/legacyuser /tmp/alonix-migrate inventory --home /h
 sudo -u legacyuser HOME=/home/legacyuser /tmp/alonix-migrate preview --home /home/legacyuser
 sudo -u legacyuser HOME=/home/legacyuser /tmp/alonix-migrate backup --home /home/legacyuser --dest /tmp/mig-backup
 
-sudo /tmp/alonix-migrate restore --backup-dir /tmp/mig-backup --target-home /home/migrateduser
-sudo chown -R migrateduser:migrateduser /home/migrateduser
+sudo /tmp/alonix-migrate restore --backup-dir /tmp/mig-backup --target-home /home/migrateduser --target-user migrateduser
 
-echo "=== Verify restored migrateduser ==="
+echo "=== Verify restored migrateduser (UID 1600 != 1500) ==="
 sudo -u migrateduser HOME=/home/migrateduser bash -s <<'MEOF'
 set -euo pipefail
+test "$(id -u)" = "1600"
 test ! -e ~/dusky
 test ! -e ~/fix_dusky_hardware.sh
-sqlite3 ~/.mozilla/firefox/default/places.sqlite "SELECT url FROM moz_places;"
-git -C ~/Projects/app1 status --short
-stat -c '%a' ~/.ssh/id_ed25519
-stat -c '%s %b' ~/Downloads/sparse.img
-readlink ~/Documents/link.txt
-grep 'font_size' ~/.config/kitty/alonix-theme.conf
+test "$(cat ~/.var/app/com.example.App/config/prefs.conf)" = "FLATPAK_APP_DATA=1"
+sqlite3 ~/.mozilla/firefox/default/places.sqlite "SELECT url FROM moz_places;" | grep -q "https://alonix.local"
+git -C ~/Projects/app1 status --short | grep -q "M main.txt"
+test "$(stat -c '%a' ~/.ssh/id_ed25519)" = "600"
+test "$(stat -c '%u' ~/.ssh/id_ed25519)" = "1600"
+test "$(stat -c '%s %b' ~/Downloads/sparse.img)" = "10485760 0"
+test "$(readlink ~/Documents/link.txt)" = "target.txt"
+grep -q 'font_size 15' ~/.config/kitty/alonix-theme.conf
 MEOF
+sudo grep -q '"status": "user_sign_in_required"' /tmp/mig-backup/acceptance-report.json
 echo "MIGRATION_VM_TEST_PASSED"
 EOF

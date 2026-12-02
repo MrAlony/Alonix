@@ -55,6 +55,22 @@ stage_and_promote_dir() {
   ln -f "$pool_pkg" "${stage_dir}/${base_pkg}" 2>/dev/null || cp -f "$pool_pkg" "${stage_dir}/${base_pkg}"
   ln -f "$pool_sig" "${stage_dir}/${base_pkg}.sig" 2>/dev/null || cp -f "$pool_sig" "${stage_dir}/${base_pkg}.sig"
 
+  # Retain previous generation's package+sig inside stage_dir (outside the new DB)
+  # so in-flight clients that cached the prior DB still fetch from .../current/ without 404.
+  if [[ -L "${chan_dir}/current" ]] && [[ -d "${chan_dir}/current" ]]; then
+    for prev_pkg in "${chan_dir}/current"/*.pkg.tar.zst; do
+      [[ -f "$prev_pkg" ]] || continue
+      local prev_base
+      prev_base="$(basename "$prev_pkg")"
+      if [[ "$prev_base" != "$base_pkg" ]]; then
+        ln -f "$prev_pkg" "${stage_dir}/${prev_base}" 2>/dev/null || cp -f "$prev_pkg" "${stage_dir}/${prev_base}"
+        if [[ -f "${prev_pkg}.sig" ]]; then
+          ln -f "${prev_pkg}.sig" "${stage_dir}/${prev_base}.sig" 2>/dev/null || cp -f "${prev_pkg}.sig" "${stage_dir}/${prev_base}.sig"
+        fi
+      fi
+    done
+  fi
+
   # 2. Build & sign repo DB inside staging directory
   repo-add --sign --key "$key_fpr" "${stage_dir}/alonix-lab.db.tar.zst" "${stage_dir}/${base_pkg}" >/dev/null
 

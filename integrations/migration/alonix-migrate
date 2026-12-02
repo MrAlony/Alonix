@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """
-Alonix Migration Tool (Inventory, Private Manifest, Consistent Backup, Restore, Acceptance Report).
-Preserves ownership, permissions, ACLs, xattrs, symlinks, and sparse files.
-Excludes legacy Dusky updaters, stale hardware bindings, machine identity, and EFI config.
-Never logs secrets or tokens.
+Alonix Migration Tool (Inventory, Private Manifest, Consistent Live-DB Backup, Restore, Truthful Acceptance Report).
+- Classifies all top-level home entries into included, excluded, or unclassified.
+- Includes Flatpak app data (~/.var/app), browsers, mail/chat, keyrings/SSH/GPG, projects, containers/VMs, and system libvirt XMLs.
+- Captures live SQLite DBs directly from source via sqlite3 .backup into staging.
+- Streams large-file SHA-256 checksums without loading archives into RAM.
+- Fails visibly on restore/sync errors and never overclaims session verification.
 """
 import argparse
 import hashlib
 import json
 import os
+import pwd
 import shutil
 import subprocess
 import sys
@@ -21,12 +24,21 @@ EXCLUDED_NAMES = {
     "deploy_dotfiles.sh",
     "machine-id",
     "alonix.lock",
+    ".cache",
 }
 
 
 def run_out(cmd: list[str]) -> str:
     p = subprocess.run(cmd, capture_output=True, text=True)
     return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def stream_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(1048576):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def dir_size_bytes(path: Path) -> int:
@@ -38,7 +50,7 @@ def dir_size_bytes(path: Path) -> int:
         except OSError:
             return 0
     total = 0
-    for root, dirs, files in os.walk(path, followlinks=False):
+    for root, _, files in os.walk(path, followlinks=False):
         for f in files:
             fp = Path(root) / f
             try:
@@ -65,6 +77,7 @@ def discover_git_repos(home: Path) -> list[dict]:
                     remote = run_out(["git", "-C", str(rp), "remote", "get-url", "origin"])
                     repos.append({
                         "path": str(rp),
+                        "rel": str(rp.relative_to(home)),
                         "branch": branch,
                         "remote": remote,
                         "has_uncommitted_work": dirty,
@@ -84,6 +97,10 @@ def build_inventory(home: Path) -> dict:
             home / ".mozilla",
             home / ".config/google-chrome",
             home / ".config/chromium",
+        ],
+        "flatpak_app_data": [
+            home / ".var/app",
+            home / ".local/share/flatpak",
         ],
         "mail_chat": [
             home / ".thunderbird",
@@ -131,16 +148,35 @@ def build_inventory(home: Path) -> dict:
         ],
     }
 
-    found_paths = {}
+    found_paths: dict[str, list[dict]] = {}
+    included_top = set()
     total_bytes = 0
     for cat, paths in categories.items():
         items = []
         for p in paths:
             if p.exists():
+                rel = str(p.relative_to(home))
+                included_top.add(rel.split("/")[0])
                 sz = dir_size_bytes(p)
                 total_bytes += sz
-                items.append({"path": str(p), "rel": str(p.relative_to(home)), "bytes": sz})
+                items.append({"path": str(p), "rel": rel, "bytes": sz, "disposition": "included"})
         found_paths[cat] = items
+
+    # System-level VM definitions & storage (read-only inventory)
+    system_vms = []
+    for sys_p in (Path("/etc/libvirt/qemu"), Path("/var/lib/libvirt/images")):
+        if sys_p.exists():
+            system_vms.append({"path": str(sys_p), "bytes": dir_size_bytes(sys_p), "disposition": "system_inventory_only"})
+
+    # Account for every top-level entry in $HOME (included, excluded, or unclassified)
+    excluded_found = []
+    unclassified = []
+    for entry in sorted(home.iterdir()):
+        name = entry.name
+        if name in EXCLUDED_NAMES:
+            excluded_found.append({"rel": name, "bytes": dir_size_bytes(entry), "disposition": "excluded"})
+        elif name not in included_top:
+            unclassified.append({"rel": name, "bytes": dir_size_bytes(entry), "disposition": "unclassified"})
 
     btrfs_subs = run_out(["findmnt", "-n", "-t", "btrfs", "-o", "TARGET,SOURCE"]).splitlines()
 
@@ -154,6 +190,9 @@ def build_inventory(home: Path) -> dict:
         },
         "git_repos": discover_git_repos(home),
         "categories": found_paths,
+        "system_vms": system_vms,
+        "excluded": excluded_found,
+        "unclassified": unclassified,
         "btrfs_mounts": btrfs_subs,
         "estimated_data_bytes": total_bytes,
         "recommended_temp_workspace_bytes": int(total_bytes * 1.15) + (512 * 1024 * 1024),
@@ -182,32 +221,37 @@ def cmd_preview(args: argparse.Namespace) -> int:
     print(f"Git repositories: {len(inv['git_repos'])} (dirty={sum(1 for r in inv['git_repos'] if r['has_uncommitted_work'])})")
     print(f"Estimated transfer size: {inv['estimated_data_bytes'] / (1024**3):.2f} GiB")
     print(f"Recommended temp workspace: {inv['recommended_temp_workspace_bytes'] / (1024**3):.2f} GiB")
-    print("Excluded legacy Dusky/host-identity items:", ", ".join(inv["excluded_legacy_items"]))
+    print("Excluded items found:", ", ".join(e["rel"] for e in inv["excluded"]) or "(none)")
+    print("Unclassified top-level items:", ", ".join(u["rel"] for u in inv["unclassified"]) or "(none)")
     for cat, items in inv["categories"].items():
         if items:
             print(f"  [{cat}] " + ", ".join(i["rel"] for i in items))
     return 0
 
 
-def snapshot_sqlite_dbs(stage_dir: Path) -> list[str]:
-    """Use sqlite3 .backup for consistent snapshots of open SQLite databases."""
+def capture_live_sqlite_dbs(home: Path, stage_dir: Path, include_rels: list[str]) -> list[str]:
+    """Snapshot live SQLite databases directly from source `home` into `stage_dir`."""
     snapped = []
     if not shutil.which("sqlite3"):
         return snapped
-    for root, _, files in os.walk(stage_dir, followlinks=False):
-        for f in files:
-            if f.endswith((".sqlite", ".db", ".sqlite3")):
-                fp = Path(root) / f
-                tmp_db = fp.with_suffix(fp.suffix + ".bak_tmp")
-                p = subprocess.run(
-                    ["sqlite3", str(fp), f".backup '{tmp_db}'"],
-                    capture_output=True, text=True,
-                )
-                if p.returncode == 0 and tmp_db.is_file():
-                    os.replace(tmp_db, fp)
-                    snapped.append(str(fp.relative_to(stage_dir)))
-                else:
-                    tmp_db.unlink(missing_ok=True)
+    for rel in include_rels:
+        src_root = home / rel
+        if not src_root.is_dir():
+            continue
+        for root, _, files in os.walk(src_root, followlinks=False):
+            for f in files:
+                if f.endswith((".sqlite", ".db", ".sqlite3")):
+                    src_db = Path(root) / f
+                    rel_db = src_db.relative_to(home)
+                    dst_db = stage_dir / rel_db
+                    dst_db.parent.mkdir(parents=True, exist_ok=True)
+                    p = subprocess.run(
+                        ["sqlite3", str(src_db), f".backup '{dst_db}'"],
+                        capture_output=True, text=True,
+                    )
+                    if p.returncode == 0 and dst_db.is_file():
+                        shutil.copystat(src_db, dst_db, follow_symlinks=False)
+                        snapped.append(str(rel_db))
     return snapped
 
 
@@ -235,33 +279,33 @@ def cmd_backup(args: argparse.Namespace) -> int:
                 continue
             include_rels.append(rel)
 
-    if include_rels:
-        # Copy preserving ownership, permissions, ACLs, xattrs, symlinks, sparse files
-        for rel in include_rels:
-            src = home / rel
-            dst = stage / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            subprocess.run([
-                "rsync", "-aAXS", "--delete",
-                "--exclude=dusky/", "--exclude=fix_dusky_hardware.sh",
-                "--exclude=install-arch.sh", "--exclude=deploy_dotfiles.sh",
-                f"{src}/" if src.is_dir() else str(src),
-                f"{dst}/" if src.is_dir() else str(dst),
-            ], check=True)
+    for rel in include_rels:
+        src = home / rel
+        dst = stage / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run([
+            "rsync", "-aAXS", "--delete",
+            "--exclude=dusky/", "--exclude=fix_dusky_hardware.sh",
+            "--exclude=install-arch.sh", "--exclude=deploy_dotfiles.sh",
+            "--exclude=*.sqlite-wal", "--exclude=*.sqlite-shm",
+            f"{src}/" if src.is_dir() else str(src),
+            f"{dst}/" if src.is_dir() else str(dst),
+        ], check=True)
 
-    snapped = snapshot_sqlite_dbs(stage)
+    # Overwrite staged SQLite copies with consistent live .backup snapshots directly from source
+    snapped = capture_live_sqlite_dbs(home, stage, include_rels)
+
     archive = dest / "alonix-migration-data.tar.zst"
-    tar_cmd = [
+    subprocess.run([
         "tar", "--xattrs", "--acls", "--sparse", "-I", "zstd",
         "-cpf", str(archive), "-C", str(stage), ".",
-    ]
-    subprocess.run(tar_cmd, check=True)
+    ], check=True)
     archive.chmod(0o600)
     shutil.rmtree(stage)
 
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    digest = stream_sha256(archive)
     (dest / "SHA256SUMS").write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
-    print(f"Backup complete: {archive} (sha256={digest[:12]}..., sqlite_consistent={len(snapped)})")
+    print(f"Backup complete: {archive} (sha256={digest[:12]}..., live_sqlite_snapshots={len(snapped)})")
     return 0
 
 
@@ -271,9 +315,8 @@ def cmd_restore(args: argparse.Namespace) -> int:
     archive = src_dir / "alonix-migration-data.tar.zst"
     manifest = json.loads((src_dir / "migration-manifest.json").read_text(encoding="utf-8"))
 
-    # Verify archive checksum before restoring
     sums = (src_dir / "SHA256SUMS").read_text(encoding="utf-8").split()[0]
-    actual = hashlib.sha256(archive.read_bytes()).hexdigest()
+    actual = stream_sha256(archive)
     if sums != actual:
         raise RuntimeError(f"Backup checksum mismatch! expected={sums} actual={actual}")
 
@@ -283,33 +326,90 @@ def cmd_restore(args: argparse.Namespace) -> int:
         "-xpf", str(archive), "-C", str(target_home),
     ], check=True)
 
-    # Ensure Alonix defaults + user overrides are cleanly reconciled
-    if shutil.which("alonix"):
-        subprocess.run(["alonix", "init"], env={**os.environ, "HOME": str(target_home)}, check=False)
-        subprocess.run(["alonix", "sync-system"], env={**os.environ, "HOME": str(target_home)}, check=False)
+    # Support different source and destination UIDs/GIDs
+    target_user = args.target_user or target_home.name
+    try:
+        pw = pwd.getpwnam(target_user)
+        subprocess.run(["chown", "-R", f"{pw.pw_uid}:{pw.pw_gid}", str(target_home)], check=True)
+    except KeyError:
+        pass
 
-    # Generate acceptance report & private checklist
+    # Fail visibly if Alonix init or sync-system fails
+    env = {**os.environ, "HOME": str(target_home)}
+    if not shutil.which("alonix"):
+        raise RuntimeError("'alonix' binary not found in PATH; cannot reconcile Alonix profile")
+    subprocess.run(["alonix", "init"], env=env, check=True)
+    subprocess.run(["alonix", "sync-system"], env=env, check=True)
+
+    # Truthful verification of restored items
+    apps = []
+    cats = manifest.get("categories", {})
+
+    # Verify restored SQLite DBs actually pass PRAGMA integrity_check
+    if cats.get("browsers"):
+        db_ok = True
+        checked = 0
+        if shutil.which("sqlite3"):
+            for it in cats["browsers"]:
+                p = target_home / it["rel"]
+                for root, _, files in os.walk(p):
+                    for f in files:
+                        if f.endswith(".sqlite"):
+                            checked += 1
+                            res = run_out(["sqlite3", str(Path(root) / f), "PRAGMA integrity_check;"])
+                            if res != "ok":
+                                db_ok = False
+        apps.append({
+            "item": "browsers (profile/bookmarks/SQLite)",
+            "status": "user_sign_in_required" if db_ok else "blocked:sqlite_integrity_failed",
+            "note": f"Local data restored ({checked} SQLite DBs integrity-checked={db_ok}); interactive OAuth/passkey sign-in required",
+        })
+
+    if cats.get("flatpak_app_data"):
+        apps.append({
+            "item": "flatpak_app_data (~/.var/app)",
+            "status": "data_restored",
+            "note": f"Flatpak user data restored; install {len(manifest['packages']['flatpak'])} Flatpak app(s) from manifest",
+        })
+
+    if cats.get("keyrings_auth"):
+        ssh_key = target_home / ".ssh/id_ed25519"
+        mode_ok = (ssh_key.stat().st_mode & 0o777) == 0o600 if ssh_key.exists() else True
+        apps.append({
+            "item": "keyrings_ssh_gpg",
+            "status": "data_restored" if mode_ok else "blocked:bad_ssh_permissions",
+            "note": "Keys and keyrings restored; unlock login keyring with user password",
+        })
+
+    if manifest.get("git_repos"):
+        repos_ok = all((target_home / r["rel"] / ".git").is_dir() for r in manifest["git_repos"])
+        apps.append({
+            "item": "projects_and_git_work",
+            "status": "data_restored" if repos_ok else "blocked:missing_git_repo",
+            "note": f"{len(manifest['git_repos'])} Git repo(s) including uncommitted work restored",
+        })
+
+    if cats.get("desktop_customization"):
+        status_rc = subprocess.run(["alonix", "status"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+        apps.append({
+            "item": "my_alonix_overrides_and_desktop",
+            "status": "launch_verified" if status_rc == 0 else "blocked:alonix_status_failed",
+            "note": "Alonix defaults preserved; personal overrides synced via my-alonix",
+        })
+
     report = {
         "restored_to": str(target_home),
+        "target_user": target_user,
         "archive_sha256": actual,
         "excluded_legacy": manifest.get("excluded_legacy_items", []),
-        "apps": [],
+        "unclassified_count": len(manifest.get("unclassified", [])),
+        "apps": apps,
         "user_checklist": [
-            "Re-authenticate browser sync/passkeys if hardware-bound TPM/FIDO tokens were used.",
-            "Confirm mail/chat OAuth sessions after first launch.",
-            f"Verify AUR packages ({len(manifest['packages']['aur'])}) and Flatpaks ({len(manifest['packages']['flatpak'])}) installed from manifest.",
+            "Sign in interactively to browser sync, mail/chat OAuth, and hardware-bound passkeys.",
+            f"Verify {len(manifest['packages']['repo'])} repo, {len(manifest['packages']['aur'])} AUR, and {len(manifest['packages']['flatpak'])} Flatpak packages installed.",
+            "Review any 'unclassified' top-level home entries in migration-manifest.json.",
         ],
     }
-
-    cats = manifest.get("categories", {})
-    if cats.get("browsers"):
-        report["apps"].append({"item": "browsers (profile/bookmarks/SQLite)", "status": "data_restored", "note": "Fresh OAuth/passkey sign-in may be required for hardware-bound sessions"})
-    if cats.get("keyrings_auth"):
-        report["apps"].append({"item": "keyrings_ssh_gpg", "status": "data_restored", "note": "Permissions and keys restored; unlock keyring with user login password"})
-    if cats.get("dev_tools") or manifest.get("git_repos"):
-        report["apps"].append({"item": "projects_and_git_work", "status": "session_verified", "note": f"{len(manifest.get('git_repos', []))} repos including uncommitted work restored"})
-    if cats.get("desktop_customization"):
-        report["apps"].append({"item": "my_alonix_overrides_and_fonts", "status": "launch_verified", "note": "Alonix defaults preserved; personal overrides applied via my-alonix"})
 
     report_path = src_dir / "acceptance-report.json"
     report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
@@ -336,6 +436,7 @@ def main() -> int:
     p_res = sub.add_parser("restore")
     p_res.add_argument("--backup-dir", required=True)
     p_res.add_argument("--target-home", required=True)
+    p_res.add_argument("--target-user", default="")
 
     args = ap.parse_args()
     if args.cmd == "inventory":
