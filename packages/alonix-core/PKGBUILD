@@ -91,11 +91,13 @@ INFO
   install -Dm644 "${ALONIX_SRC_DIR}/packs/midnight-ember/pack.toml" "${pkgdir}/usr/share/alonix/packs/midnight-ember/pack.toml"
   install -Dm644 "${ALONIX_SRC_DIR}/packs/midnight-ember/settings/kitty.toml" "${pkgdir}/usr/share/alonix/packs/midnight-ember/settings/kitty.toml"
 
-  # Installer, Migration & Durable ESP sync hook
+  # Installer, Migration, Repo Trust & Durable ESP sync hook
   install -Dm755 "${ALONIX_SRC_DIR}/installer/alonix-install" "${pkgdir}/usr/bin/alonix-install"
   install -Dm755 "${ALONIX_SRC_DIR}/integrations/migration/alonix-migrate" "${pkgdir}/usr/bin/alonix-migrate"
   install -Dm755 "${ALONIX_SRC_DIR}/packages/alonix-core/alonix-esp-sync" "${pkgdir}/usr/bin/alonix-esp-sync"
   install -Dm644 "${ALONIX_SRC_DIR}/packages/alonix-core/95-alonix-esp-sync.hook" "${pkgdir}/usr/share/libalpm/hooks/95-alonix-esp-sync.hook"
+  install -Dm644 "${ALONIX_SRC_DIR}/packages/alonix-core/alonix-trusted.gpg" "${pkgdir}/usr/share/alonix/keyrings/alonix.gpg"
+  install -Dm644 "${ALONIX_SRC_DIR}/packages/alonix-core/alonix-repo.conf" "${pkgdir}/usr/share/alonix/alonix-repo.conf"
 
   # Full Dusky+Akarsh desktop skeleton (preserving symlinks & permissions)
   install -d "${pkgdir}/usr/share/alonix/skel"

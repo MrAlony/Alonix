@@ -452,6 +452,8 @@ def execute_stage(stage: str, args: argparse.Namespace, state: dict) -> None:
 
         # Enable durable /efi/EFI/alonix kernel/initramfs sync (never touches ESP root /vmlinuz-linux)
         Path("/mnt/etc/alonix-esp-sync").write_text("enabled=1\n", encoding="utf-8")
+        if plan.get("efi_fs_uuid"):
+            Path("/mnt/etc/alonix-esp-uuid").write_text(f"{plan['efi_fs_uuid']}\n", encoding="utf-8")
         run(["arch-chroot", "/mnt", "alonix-esp-sync"])
 
         (entries_dir / "alonix.conf").write_text(
@@ -479,7 +481,9 @@ def execute_stage(stage: str, args: argparse.Namespace, state: dict) -> None:
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         if passwd_check.returncode != 0:
-            run(["arch-chroot", "/mnt", "useradd", "-m", "-G", "wheel", "-s", "/bin/bash", args.username])
+            run(["arch-chroot", "/mnt", "useradd", "-m", "-G", "wheel,seat,video", "-s", "/bin/bash", args.username])
+        else:
+            run(["arch-chroot", "/mnt", "usermod", "-aG", "wheel,seat,video", args.username])
         if args.password_hash:
             run(["arch-chroot", "/mnt", "usermod", "-p", args.password_hash, args.username])
         elif args.password:
@@ -493,8 +497,17 @@ def execute_stage(stage: str, args: argparse.Namespace, state: dict) -> None:
         else:
             sudoers.write_text("%wheel ALL=(ALL:ALL) ALL\n", encoding="utf-8")
         sudoers.chmod(0o440)
-        run(["arch-chroot", "/mnt", "systemctl", "enable", "NetworkManager", "sshd", "qemu-guest-agent"])
+        run(["arch-chroot", "/mnt", "systemctl", "enable", "NetworkManager", "sshd", "qemu-guest-agent", "seatd"])
         run(["arch-chroot", "/mnt", "su", "-", args.username, "-c", "alonix init && alonix sync-system"])
+        bp = Path(f"/mnt/home/{args.username}/.bash_profile")
+        bp.write_text(
+            '[[ -f ~/.bashrc ]] && . ~/.bashrc\n'
+            'if [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" && "$(tty)" == "/dev/tty1" ]]; then\n'
+            '  exec dbus-run-session Hyprland\n'
+            'fi\n',
+            encoding="utf-8",
+        )
+        run(["arch-chroot", "/mnt", "chown", f"{args.username}:{args.username}", f"/home/{args.username}/.bash_profile"])
 
 
 def main() -> int:

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
-Alonix Migration Tool (Inventory, Private Manifest, Consistent Live-DB Backup, Restore, Truthful Acceptance Report).
-- Classifies all top-level home entries into included, excluded, or unclassified.
-- Includes Flatpak app data (~/.var/app), browsers, mail/chat, keyrings/SSH/GPG, projects, containers/VMs, and system libvirt XMLs.
-- Captures live SQLite DBs directly from source via sqlite3 .backup into staging.
+Alonix Migration Tool (Actionable Laptop-Scale Transfer & Verification).
+- Accounts for nested directories under ~/.config, ~/.local/share, and ~/.var/app.
+- Explicitly inventories Zen, Brave, Helium, Firefox, Chromium, Vesktop, Steam, Waydroid,
+  Flatpaks, dev tools, dirty/untracked Git projects, user services, keyrings, and Windows VM bindings.
+- Captures live SQLite DBs directly from source via sqlite3 .backup; fails visibly on capture errors.
 - Streams large-file SHA-256 checksums without loading archives into RAM.
-- Fails visibly on restore/sync errors and never overclaims session verification.
+- Supports package reinstallation, cross-UID restore, and an explicit unresolved-items list.
 """
 import argparse
 import hashlib
@@ -26,6 +27,9 @@ EXCLUDED_NAMES = {
     "alonix.lock",
     ".cache",
 }
+
+KNOWN_CONFIG_EXCLUDES = {"dusky", "pulse", "dconf", "fontconfig"}
+KNOWN_SHARE_EXCLUDES = {"dusky", "Trash", "gvfs-metadata", "recently-used.xbel"}
 
 
 def run_out(cmd: list[str]) -> str:
@@ -93,10 +97,14 @@ def build_inventory(home: Path) -> dict:
 
     categories = {
         "browsers": [
+            home / ".config/zen",
+            home / ".zen",
             home / ".config/mozilla",
             home / ".mozilla",
             home / ".config/google-chrome",
             home / ".config/chromium",
+            home / ".config/BraveSoftware",
+            home / ".config/net.imput.helium",
         ],
         "flatpak_app_data": [
             home / ".var/app",
@@ -106,6 +114,7 @@ def build_inventory(home: Path) -> dict:
             home / ".thunderbird",
             home / ".config/Element",
             home / ".config/discord",
+            home / ".config/vesktop",
             home / ".config/Slack",
             home / ".local/share/TelegramDesktop",
         ],
@@ -118,16 +127,25 @@ def build_inventory(home: Path) -> dict:
             home / ".cargo",
             home / ".rustup",
             home / ".config/Code",
+            home / ".config/Codex",
+            home / ".config/Antigravity",
+            home / ".config/Antigravity IDE",
             home / ".local/bin",
+            home / ".local/share/nvim",
+            home / ".local/share/pnpm",
+            home / ".local/share/uv",
+            home / ".local/share/opencode",
         ],
         "databases": [
             home / ".local/share/akonadi",
             home / ".local/share/alonix",
         ],
-        "containers_vms": [
+        "containers_vms_gaming": [
             home / ".local/share/containers",
             home / ".local/share/docker",
             home / ".local/share/libvirt",
+            home / ".local/share/Steam",
+            home / ".local/share/waydroid",
         ],
         "desktop_customization": [
             home / ".config/systemd/user",
@@ -136,6 +154,8 @@ def build_inventory(home: Path) -> dict:
             home / ".local/share/icons",
             home / ".local/share/applications",
             home / ".config/alonix/my-alonix",
+            home / ".config/mpv",
+            home / ".config/spicetify",
         ],
         "user_data": [
             home / "Desktop",
@@ -149,6 +169,7 @@ def build_inventory(home: Path) -> dict:
     }
 
     found_paths: dict[str, list[dict]] = {}
+    included_rels = set()
     included_top = set()
     total_bytes = 0
     for cat, paths in categories.items():
@@ -156,27 +177,43 @@ def build_inventory(home: Path) -> dict:
         for p in paths:
             if p.exists():
                 rel = str(p.relative_to(home))
+                included_rels.add(rel)
                 included_top.add(rel.split("/")[0])
                 sz = dir_size_bytes(p)
                 total_bytes += sz
                 items.append({"path": str(p), "rel": rel, "bytes": sz, "disposition": "included"})
         found_paths[cat] = items
 
-    # System-level VM definitions & storage (read-only inventory)
-    system_vms = []
-    for sys_p in (Path("/etc/libvirt/qemu"), Path("/var/lib/libvirt/images")):
+    # System-level Windows VM integration inventory (recreate machine bindings, never blindly overwrite)
+    vm_bindings = []
+    for sys_p in (
+        Path("/etc/libvirt/qemu/win11-baremetal.xml"),
+        Path("/etc/libvirt/hooks/qemu.d"),
+        Path("/var/lib/libvirt/qemu/nvram/win11-baremetal_VARS.fd"),
+        Path("/var/lib/libvirt/swtpm"),
+        Path("/var/lib/libvirt/images/win11_baremetal.vmdk"),
+    ):
         if sys_p.exists():
-            system_vms.append({"path": str(sys_p), "bytes": dir_size_bytes(sys_p), "disposition": "system_inventory_only"})
+            vm_bindings.append({"path": str(sys_p), "bytes": dir_size_bytes(sys_p), "disposition": "recreate_machine_binding"})
 
-    # Account for every top-level entry in $HOME (included, excluded, or unclassified)
+    # Account for top-level $HOME plus nested ~/.config/* and ~/.local/share/*
     excluded_found = []
     unclassified = []
     for entry in sorted(home.iterdir()):
         name = entry.name
         if name in EXCLUDED_NAMES:
             excluded_found.append({"rel": name, "bytes": dir_size_bytes(entry), "disposition": "excluded"})
-        elif name not in included_top:
+        elif name not in included_top and name not in (".config", ".local"):
             unclassified.append({"rel": name, "bytes": dir_size_bytes(entry), "disposition": "unclassified"})
+
+    for sub_parent, known_ex in ((home / ".config", KNOWN_CONFIG_EXCLUDES), (home / ".local/share", KNOWN_SHARE_EXCLUDES)):
+        if sub_parent.is_dir():
+            for entry in sorted(sub_parent.iterdir()):
+                rel = str(entry.relative_to(home))
+                if entry.name in known_ex or entry.name in EXCLUDED_NAMES:
+                    excluded_found.append({"rel": rel, "bytes": dir_size_bytes(entry), "disposition": "excluded"})
+                elif rel not in included_rels:
+                    unclassified.append({"rel": rel, "bytes": dir_size_bytes(entry), "disposition": "unclassified"})
 
     btrfs_subs = run_out(["findmnt", "-n", "-t", "btrfs", "-o", "TARGET,SOURCE"]).splitlines()
 
@@ -190,7 +227,7 @@ def build_inventory(home: Path) -> dict:
         },
         "git_repos": discover_git_repos(home),
         "categories": found_paths,
-        "system_vms": system_vms,
+        "system_vm_bindings": vm_bindings,
         "excluded": excluded_found,
         "unclassified": unclassified,
         "btrfs_mounts": btrfs_subs,
@@ -219,21 +256,23 @@ def cmd_preview(args: argparse.Namespace) -> int:
     print(f"Source Home: {inv['home']}")
     print(f"Repo packages: {len(inv['packages']['repo'])} | AUR: {len(inv['packages']['aur'])} | Flatpak: {len(inv['packages']['flatpak'])}")
     print(f"Git repositories: {len(inv['git_repos'])} (dirty={sum(1 for r in inv['git_repos'] if r['has_uncommitted_work'])})")
+    print(f"System VM bindings: {len(inv['system_vm_bindings'])}")
     print(f"Estimated transfer size: {inv['estimated_data_bytes'] / (1024**3):.2f} GiB")
     print(f"Recommended temp workspace: {inv['recommended_temp_workspace_bytes'] / (1024**3):.2f} GiB")
-    print("Excluded items found:", ", ".join(e["rel"] for e in inv["excluded"]) or "(none)")
-    print("Unclassified top-level items:", ", ".join(u["rel"] for u in inv["unclassified"]) or "(none)")
+    print(f"Excluded items ({len(inv['excluded'])}):", ", ".join(e["rel"] for e in inv["excluded"][:10]) or "(none)")
+    print(f"Unclassified nested/top items ({len(inv['unclassified'])}):", ", ".join(u["rel"] for u in inv["unclassified"][:15]) or "(none)")
     for cat, items in inv["categories"].items():
         if items:
             print(f"  [{cat}] " + ", ".join(i["rel"] for i in items))
     return 0
 
 
-def capture_live_sqlite_dbs(home: Path, stage_dir: Path, include_rels: list[str]) -> list[str]:
-    """Snapshot live SQLite databases directly from source `home` into `stage_dir`."""
-    snapped = []
+def capture_live_sqlite_dbs(home: Path, stage_dir: Path, include_rels: list[str], ignore_errors: bool) -> tuple[list[str], list[dict]]:
+    """Snapshot live SQLite databases directly from source `home` into `stage_dir`; fail visibly on errors."""
+    snapped: list[str] = []
+    failed: list[dict] = []
     if not shutil.which("sqlite3"):
-        return snapped
+        return snapped, [{"db": "*", "error": "sqlite3 binary missing"}]
     for rel in include_rels:
         src_root = home / rel
         if not src_root.is_dir():
@@ -252,7 +291,11 @@ def capture_live_sqlite_dbs(home: Path, stage_dir: Path, include_rels: list[str]
                     if p.returncode == 0 and dst_db.is_file():
                         shutil.copystat(src_db, dst_db, follow_symlinks=False)
                         snapped.append(str(rel_db))
-    return snapped
+                    else:
+                        failed.append({"db": str(rel_db), "error": p.stderr.strip() or f"exit {p.returncode}"})
+    if failed and not ignore_errors:
+        raise RuntimeError(f"Live SQLite backup failed for {len(failed)} database(s): {failed}")
+    return snapped, failed
 
 
 def cmd_backup(args: argparse.Namespace) -> int:
@@ -262,10 +305,6 @@ def cmd_backup(args: argparse.Namespace) -> int:
     dest.chmod(0o700)
 
     inv = build_inventory(home)
-    manifest_path = dest / "migration-manifest.json"
-    manifest_path.write_text(json.dumps(inv, indent=2) + "\n", encoding="utf-8")
-    manifest_path.chmod(0o600)
-
     stage = dest / "staged_home"
     if stage.exists():
         shutil.rmtree(stage)
@@ -292,8 +331,13 @@ def cmd_backup(args: argparse.Namespace) -> int:
             f"{dst}/" if src.is_dir() else str(dst),
         ], check=True)
 
-    # Overwrite staged SQLite copies with consistent live .backup snapshots directly from source
-    snapped = capture_live_sqlite_dbs(home, stage, include_rels)
+    snapped, failed_dbs = capture_live_sqlite_dbs(home, stage, include_rels, args.ignore_db_errors)
+    inv["live_sqlite_snapshots"] = snapped
+    inv["failed_sqlite_snapshots"] = failed_dbs
+
+    manifest_path = dest / "migration-manifest.json"
+    manifest_path.write_text(json.dumps(inv, indent=2) + "\n", encoding="utf-8")
+    manifest_path.chmod(0o600)
 
     archive = dest / "alonix-migration-data.tar.zst"
     subprocess.run([
@@ -305,7 +349,7 @@ def cmd_backup(args: argparse.Namespace) -> int:
 
     digest = stream_sha256(archive)
     (dest / "SHA256SUMS").write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
-    print(f"Backup complete: {archive} (sha256={digest[:12]}..., live_sqlite_snapshots={len(snapped)})")
+    print(f"Backup complete: {archive} (sha256={digest[:12]}..., live_sqlite_snapshots={len(snapped)}, failed_dbs={len(failed_dbs)})")
     return 0
 
 
@@ -320,13 +364,17 @@ def cmd_restore(args: argparse.Namespace) -> int:
     if sums != actual:
         raise RuntimeError(f"Backup checksum mismatch! expected={sums} actual={actual}")
 
+    if args.install_packages:
+        repo_pkgs = manifest.get("packages", {}).get("repo", [])
+        if repo_pkgs:
+            subprocess.run(["pacman", "-S", "--needed", "--noconfirm", *repo_pkgs], check=True)
+
     target_home.mkdir(parents=True, exist_ok=True)
     subprocess.run([
         "tar", "--xattrs", "--acls", "--sparse", "-I", "zstd",
         "-xpf", str(archive), "-C", str(target_home),
     ], check=True)
 
-    # Support different source and destination UIDs/GIDs
     target_user = args.target_user or target_home.name
     try:
         pw = pwd.getpwnam(target_user)
@@ -334,18 +382,16 @@ def cmd_restore(args: argparse.Namespace) -> int:
     except KeyError:
         pass
 
-    # Fail visibly if Alonix init or sync-system fails
     env = {**os.environ, "HOME": str(target_home)}
     if not shutil.which("alonix"):
         raise RuntimeError("'alonix' binary not found in PATH; cannot reconcile Alonix profile")
     subprocess.run(["alonix", "init"], env=env, check=True)
     subprocess.run(["alonix", "sync-system"], env=env, check=True)
 
-    # Truthful verification of restored items
     apps = []
+    unresolved = []
     cats = manifest.get("categories", {})
 
-    # Verify restored SQLite DBs actually pass PRAGMA integrity_check
     if cats.get("browsers"):
         db_ok = True
         checked = 0
@@ -369,7 +415,7 @@ def cmd_restore(args: argparse.Namespace) -> int:
         apps.append({
             "item": "flatpak_app_data (~/.var/app)",
             "status": "data_restored",
-            "note": f"Flatpak user data restored; install {len(manifest['packages']['flatpak'])} Flatpak app(s) from manifest",
+            "note": f"Flatpak user data restored; {len(manifest['packages']['flatpak'])} Flatpak app(s) listed",
         })
 
     if cats.get("keyrings_auth"):
@@ -397,17 +443,26 @@ def cmd_restore(args: argparse.Namespace) -> int:
             "note": "Alonix defaults preserved; personal overrides synced via my-alonix",
         })
 
+    for aur_p in manifest.get("packages", {}).get("aur", []):
+        unresolved.append({"type": "aur_package", "name": aur_p, "reason": "Requires AUR helper reinstall"})
+    for fp in manifest.get("packages", {}).get("flatpak", []):
+        unresolved.append({"type": "flatpak_app", "name": fp, "reason": "Requires flatpak install"})
+    for vm_b in manifest.get("system_vm_bindings", []):
+        unresolved.append({"type": "system_vm_binding", "name": vm_b["path"], "reason": "Recreate libvirt XML/hooks/NVRAM on Alonix host"})
+    for unc in manifest.get("unclassified", []):
+        unresolved.append({"type": "unclassified_home_item", "name": unc["rel"], "reason": "Review disposition before final cutover"})
+
     report = {
         "restored_to": str(target_home),
         "target_user": target_user,
         "archive_sha256": actual,
         "excluded_legacy": manifest.get("excluded_legacy_items", []),
-        "unclassified_count": len(manifest.get("unclassified", [])),
         "apps": apps,
+        "unresolved_count": len(unresolved),
+        "unresolved": unresolved,
         "user_checklist": [
             "Sign in interactively to browser sync, mail/chat OAuth, and hardware-bound passkeys.",
-            f"Verify {len(manifest['packages']['repo'])} repo, {len(manifest['packages']['aur'])} AUR, and {len(manifest['packages']['flatpak'])} Flatpak packages installed.",
-            "Review any 'unclassified' top-level home entries in migration-manifest.json.",
+            "Review 'unresolved' items (AUR, Flatpaks, Windows VM bindings, unclassified dirs).",
         ],
     }
 
@@ -432,11 +487,13 @@ def main() -> int:
     p_bak = sub.add_parser("backup")
     p_bak.add_argument("--home", default=os.environ.get("HOME", "/home/alonixuser"))
     p_bak.add_argument("--dest", required=True)
+    p_bak.add_argument("--ignore-db-errors", action="store_true")
 
     p_res = sub.add_parser("restore")
     p_res.add_argument("--backup-dir", required=True)
     p_res.add_argument("--target-home", required=True)
     p_res.add_argument("--target-user", default="")
+    p_res.add_argument("--install-packages", action="store_true")
 
     args = ap.parse_args()
     if args.cmd == "inventory":
