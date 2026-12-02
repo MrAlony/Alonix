@@ -33,20 +33,27 @@ stage_and_promote_dir() {
 
   local chan_dir="${REPO_ROOT}/${channel}"
   local gen_id
-  gen_id="$(date -u +%Y%m%dT%H%M%SZ)-${pkgver}-${pkgrel}"
+  gen_id="$(date -u +%Y%m%dT%H%M%SZ)-${pkgver}-${pkgrel}-$$"
   local stage_dir="${chan_dir}/generations/${gen_id}"
   mkdir -p "$stage_dir"
 
-  # 1. Copy immutable artifacts into pool/ first
-  cp -n "$pkg_file" "${POOL_DIR}/" 2>/dev/null || true
-  cp -n "$sig_file" "${POOL_DIR}/" 2>/dev/null || true
+  local base_pkg sha256 pool_pkg pool_sig
+  base_pkg="$(basename "$pkg_file")"
+  sha256="$(sha256sum "$pkg_file" | awk '{print $1}')"
+  pool_pkg="${POOL_DIR}/${sha256:0:12}-${base_pkg}"
+  pool_sig="${pool_pkg}.sig"
+
+  exec 9>"${REPO_ROOT}/.publish.lock"
+  flock -x 9
+
+  # 1. Copy immutable content-addressed artifacts into pool/ first
+  cp -n "$pkg_file" "$pool_pkg" 2>/dev/null || true
+  cp -n "$sig_file" "$pool_sig" 2>/dev/null || true
   gpg --armor --export "$key_fpr" > "${chan_dir}/alonix-lab.asc"
   cp -f "${chan_dir}/alonix-lab.asc" "${stage_dir}/alonix-lab.asc"
 
-  local base_pkg
-  base_pkg="$(basename "$pkg_file")"
-  ln -f "${POOL_DIR}/${base_pkg}" "${stage_dir}/${base_pkg}" 2>/dev/null || cp -f "${POOL_DIR}/${base_pkg}" "${stage_dir}/${base_pkg}"
-  ln -f "${POOL_DIR}/${base_pkg}.sig" "${stage_dir}/${base_pkg}.sig" 2>/dev/null || cp -f "${POOL_DIR}/${base_pkg}.sig" "${stage_dir}/${base_pkg}.sig"
+  ln -f "$pool_pkg" "${stage_dir}/${base_pkg}" 2>/dev/null || cp -f "$pool_pkg" "${stage_dir}/${base_pkg}"
+  ln -f "$pool_sig" "${stage_dir}/${base_pkg}.sig" 2>/dev/null || cp -f "$pool_sig" "${stage_dir}/${base_pkg}.sig"
 
   # 2. Build & sign repo DB inside staging directory
   repo-add --sign --key "$key_fpr" "${stage_dir}/alonix-lab.db.tar.zst" "${stage_dir}/${base_pkg}" >/dev/null
@@ -123,16 +130,47 @@ case "$cmd" in
       exit 1
     fi
     pkg_name="$(python3 -c "import json; print(json.load(open('$manifest'))['package'])")"
+    pkg_sha="$(python3 -c "import json; print(json.load(open('$manifest'))['sha256'])")"
     pkgver="$(python3 -c "import json; print(json.load(open('$manifest'))['pkgver'])")"
     pkgrel="$(python3 -c "import json; print(json.load(open('$manifest'))['pkgrel'])")"
     git_rev="$(python3 -c "import json; print(json.load(open('$manifest'))['git_revision'])")"
-    pkg_file="${POOL_DIR}/${pkg_name}"
-    sig_file="${POOL_DIR}/${pkg_name}.sig"
+    pkg_file="${POOL_DIR}/${pkg_sha:0:12}-${pkg_name}"
+    if [[ ! -f "$pkg_file" ]]; then
+      pkg_file="${POOL_DIR}/${pkg_name}"
+    fi
+    sig_file="${pkg_file}.sig"
     stage_and_promote_dir "$to_chan" "$pkg_file" "$sig_file" "$pkgver" "$pkgrel" "$git_rev" "$key_fpr"
     ;;
 
+  clean-release)
+    channel="${2:-candidate}"
+    pkgver="${3:-0.6.0}"
+    pkgrel="${4:-1}"
+    key_fpr="$(ensure_gpg_key)"
+    git_rev="$(git -C "$ROOT_DIR" rev-parse --short HEAD)"
+    build_tmp="$(mktemp -d)"
+    trap 'rm -rf "$build_tmp"' EXIT
+    mkdir -p "${build_tmp}/src" "${build_tmp}/target-ui" "${build_tmp}/target-cli"
+    git -C "$ROOT_DIR" archive HEAD | tar -x -C "${build_tmp}/src"
+    cp "${build_tmp}/src/packages/alonix-core/PKGBUILD" "${build_tmp}/PKGBUILD"
+    sed -i "s/^pkgver=.*/pkgver=${pkgver}/; s/^pkgrel=.*/pkgrel=${pkgrel}/" "${build_tmp}/PKGBUILD"
+    (
+      cd "$build_tmp"
+      PKGDEST="$build_tmp" \
+      ALONIX_SRC_DIR="${build_tmp}/src" \
+      ALONIX_CHANNEL="$channel" \
+      ALONIX_GIT_REV="$git_rev" \
+      ALONIX_UI_TARGET_DIR="${build_tmp}/target-ui" \
+      ALONIX_CLI_TARGET_DIR="${build_tmp}/target-cli" \
+      makepkg -f -d --noconfirm
+    )
+    pkg_file="$(ls "${build_tmp}"/alonix-core-*.pkg.tar.zst | head -n1)"
+    gpg --batch --yes --detach-sign --local-user "$key_fpr" --output "${pkg_file}.sig" "$pkg_file"
+    stage_and_promote_dir "$channel" "$pkg_file" "${pkg_file}.sig" "$pkgver" "$pkgrel" "$git_rev" "$key_fpr"
+    ;;
+
   *)
-    echo "usage: $0 {publish <dev|candidate|stable> <ver> <rel> | promote <from> <to>}" >&2
+    echo "usage: $0 {publish <dev|candidate|stable> <ver> <rel> | clean-release <chan> <ver> <rel> | promote <from> <to>}" >&2
     exit 1
     ;;
 esac

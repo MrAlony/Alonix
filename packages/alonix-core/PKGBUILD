@@ -91,6 +91,10 @@ INFO
   install -Dm644 "${ALONIX_SRC_DIR}/packs/midnight-ember/pack.toml" "${pkgdir}/usr/share/alonix/packs/midnight-ember/pack.toml"
   install -Dm644 "${ALONIX_SRC_DIR}/packs/midnight-ember/settings/kitty.toml" "${pkgdir}/usr/share/alonix/packs/midnight-ember/settings/kitty.toml"
 
+  # Installer & Migration tools
+  install -Dm755 "${ALONIX_SRC_DIR}/installer/alonix-install" "${pkgdir}/usr/bin/alonix-install"
+  install -Dm755 "${ALONIX_SRC_DIR}/integrations/migration/alonix-migrate" "${pkgdir}/usr/bin/alonix-migrate"
+
   # Full Dusky+Akarsh desktop skeleton (preserving symlinks & permissions)
   install -d "${pkgdir}/usr/share/alonix/skel"
   cp -a "${ALONIX_SRC_DIR}/desktop/skel/." "${pkgdir}/usr/share/alonix/skel/"

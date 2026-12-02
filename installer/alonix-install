@@ -1,40 +1,172 @@
 #!/usr/bin/env python3
 """
-Alonix Staged Replayable Installer.
+Alonix Staged Replayable Installer (Side-by-Side & Whole-Disk).
 Stages: discover -> storage -> pacstrap -> alonix_pkg -> boot -> first_login
-Checkpoints each stage with postcondition checks so late failures resume without
-re-running destructive partitioning.
+
+Safety invariants:
+- Side-by-side mode never calls wipefs on the whole disk or mklabel gpt.
+- Checkpoints bind to disk identity (WWN/serial/size), target PARTUUID, FS UUID,
+  EFI PARTUUID, and expected mount sources.
+- Changing --repo-url invalidates only alonix_pkg+ while preserving storage/pacstrap.
+- Dry-run state is strictly separated from executable state.
 """
 import argparse
+import getpass
 import hashlib
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 STAGES = ["discover", "storage", "pacstrap", "alonix_pkg", "boot", "first_login"]
+DEFAULT_KEYRING = "/usr/share/alonix/keyrings/alonix.gpg"
 
 
-def run(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, check=check, text=True)
+def run(cmd: list[str], *, check: bool = True, input_text: str | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, check=check, text=True, input=input_text)
 
 
-def input_digest(args: argparse.Namespace) -> str:
+def capture(cmd: list[str]) -> str:
+    return subprocess.check_output(cmd, text=True)
+
+
+def fmt_sizes(num_bytes: int) -> str:
+    gb = num_bytes / 1_000_000_000
+    gib = num_bytes / (1024 ** 3)
+    return f"{gb:.2f} GB ({gib:.2f} GiB)"
+
+
+def inspect_lsblk() -> list[dict]:
+    out = capture([
+        "lsblk", "-J", "-b", "-o",
+        "NAME,PATH,SIZE,FSTYPE,UUID,PARTUUID,MOUNTPOINTS,LABEL,WWN,SERIAL,TYPE,PKNAME"
+    ])
+    return json.loads(out).get("blockdevices", [])
+
+
+def find_disk(devices: list[dict], disk_path: str) -> dict | None:
+    real = os.path.realpath(disk_path)
+    for d in devices:
+        if os.path.realpath(d.get("path", "")) == real and d.get("type") == "disk":
+            return d
+    return None
+
+
+def find_part(devices: list[dict], ident: str) -> dict | None:
+    ident_low = ident.lower()
+    for d in devices:
+        for ch in d.get("children", []) or []:
+            if (
+                ch.get("path") == ident
+                or (ch.get("partuuid") or "").lower() == ident_low
+                or (ch.get("uuid") or "").lower() == ident_low
+                or (ch.get("label") or "").lower() == ident_low
+            ):
+                return ch
+    return None
+
+
+def disk_identity(disk: dict) -> str:
+    wwn = disk.get("wwn") or ""
+    serial = disk.get("serial") or ""
+    size = str(disk.get("size") or 0)
+    return hashlib.sha256(f"{wwn}|{serial}|{size}".encode()).hexdigest()[:16]
+
+
+def btrfs_multi_members() -> dict[str, list[str]]:
+    """Return map of btrfs UUID -> list of member device paths."""
+    members: dict[str, list[str]] = {}
+    if not shutil.which("btrfs"):
+        return members
+    proc = subprocess.run(["btrfs", "filesystem", "show"], capture_output=True, text=True)
+    cur_uuid = None
+    for line in proc.stdout.splitlines():
+        m_uuid = re.search(r"uuid:\s*([0-9a-f-]+)", line, re.I)
+        if m_uuid:
+            cur_uuid = m_uuid.group(1)
+            members.setdefault(cur_uuid, [])
+        m_dev = re.search(r"path\s+(/\S+)", line)
+        if m_dev and cur_uuid:
+            members[cur_uuid].append(m_dev.group(1))
+    return members
+
+
+def parted_free_regions(disk_path: str) -> list[tuple[int, int, int]]:
+    """Return list of (start_bytes, end_bytes, size_bytes) for free regions on disk."""
+    proc = subprocess.run(
+        ["parted", "-m", "-s", disk_path, "unit", "B", "print", "free"],
+        capture_output=True, text=True
+    )
+    regions = []
+    for line in proc.stdout.splitlines():
+        parts = line.strip().rstrip(";").split(":")
+        if len(parts) >= 5 and parts[4] == "free":
+            s = int(parts[1].rstrip("B"))
+            e = int(parts[2].rstrip("B"))
+            sz = int(parts[3].rstrip("B"))
+            regions.append((s, e, sz))
+    return regions
+
+
+def parse_size_bytes(spec: str) -> int:
+    s = spec.strip().upper()
+    mult = 1
+    if s.endswith("GIB"):
+        mult, s = 1024 ** 3, s[:-3]
+    elif s.endswith("G") or s.endswith("GB"):
+        mult, s = (1000 ** 3 if s.endswith("GB") else 1024 ** 3), s.rstrip("GB")
+    elif s.endswith("MIB"):
+        mult, s = 1024 ** 2, s[:-3]
+    elif s.endswith("M") or s.endswith("MB"):
+        mult, s = (1000 ** 2 if s.endswith("MB") else 1024 ** 2), s.rstrip("MB")
+    return int(float(s) * mult)
+
+
+def mount_source_for(path: str) -> str:
+    proc = subprocess.run(["findmnt", "-n", "-o", "SOURCE", path], capture_output=True, text=True)
+    return proc.stdout.strip()
+
+
+def mount_uuid_for(path: str) -> str:
+    proc = subprocess.run(["findmnt", "-n", "-o", "UUID", path], capture_output=True, text=True)
+    return proc.stdout.strip()
+
+
+def storage_digest(plan: dict) -> str:
     payload = json.dumps({
-        "disk": args.disk,
-        "repo_url": args.repo_url,
-        "username": args.username,
-        "hostname": args.hostname,
+        "mode": plan["mode"],
+        "disk_id": plan["disk_id"],
+        "target_partuuid": plan.get("target_partuuid", ""),
+        "efi_partuuid": plan.get("efi_partuuid", ""),
     }, sort_keys=True)
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
+
+
+def pkg_digest(args: argparse.Namespace) -> str:
+    payload = json.dumps({
+        "repo_url": args.repo_url,
+        "keyring": args.keyring,
+    }, sort_keys=True)
+    return hashlib.sha256(payload.encode()).hexdigest()[:16]
+
+
+def resolve_state_file(args: argparse.Namespace) -> Path:
+    p = Path(args.state_file)
+    if args.dry_run:
+        if p.name.endswith(".dry-run.json"):
+            return p
+        return p.with_name(f"{p.stem}.dry-run.json")
+    return p
 
 
 def load_state(state_file: Path) -> dict:
     if state_file.is_file():
         return json.loads(state_file.read_text(encoding="utf-8"))
-    return {"completed": [], "timings": {}, "input_digest": ""}
+    return {"completed": [], "timings": {}, "plan": {}, "storage_digest": "", "pkg_digest": ""}
 
 
 def save_state(state_file: Path, state: dict) -> None:
@@ -44,11 +176,26 @@ def save_state(state_file: Path, state: dict) -> None:
     os.replace(tmp, state_file)
 
 
-def verify_postcondition(stage: str, args: argparse.Namespace) -> bool:
+def verify_postcondition(stage: str, args: argparse.Namespace, state: dict) -> bool:
     if args.dry_run:
         return True
+    plan = state.get("plan", {})
+    if stage == "discover":
+        devices = inspect_lsblk()
+        disk = find_disk(devices, args.disk)
+        return disk is not None and disk_identity(disk) == plan.get("disk_id")
     if stage == "storage":
-        return Path("/mnt/boot").is_mount() and Path("/mnt/home").is_mount()
+        if not (Path("/mnt/boot").is_mount() and Path("/mnt/home").is_mount()):
+            return False
+        root_uuid = mount_uuid_for("/mnt")
+        efi_uuid = mount_uuid_for("/mnt/boot")
+        if plan.get("target_fs_uuid") and root_uuid != plan["target_fs_uuid"]:
+            print(f"SAFETY STOP: /mnt UUID ({root_uuid}) != expected ({plan['target_fs_uuid']})", file=sys.stderr)
+            return False
+        if plan.get("efi_fs_uuid") and efi_uuid != plan["efi_fs_uuid"]:
+            print(f"SAFETY STOP: /mnt/boot UUID ({efi_uuid}) != expected ({plan['efi_fs_uuid']})", file=sys.stderr)
+            return False
+        return True
     if stage == "pacstrap":
         return Path("/mnt/usr/bin/pacman").is_file()
     if stage == "alonix_pkg":
@@ -58,25 +205,174 @@ def verify_postcondition(stage: str, args: argparse.Namespace) -> bool:
     return True
 
 
-def execute_stage(stage: str, args: argparse.Namespace) -> None:
+def build_plan(args: argparse.Namespace) -> dict:
+    devices = inspect_lsblk()
+    disk = find_disk(devices, args.disk)
+    if not disk:
+        raise RuntimeError(f"Target disk {args.disk} not found")
+    if not Path("/sys/firmware/efi").exists():
+        raise RuntimeError("UEFI firmware is required for this installer path")
+
+    btrfs_members = btrfs_multi_members()
+    children = disk.get("children", []) or []
+    did = disk_identity(disk)
+
+    if args.mode == "whole-disk-erase":
+        if any(ch.get("mountpoints") and any(ch["mountpoints"]) for ch in children):
+            raise RuntimeError(f"Refusing whole-disk-erase on {args.disk}: one or more partitions are currently mounted!")
+        return {
+            "mode": "whole-disk-erase",
+            "disk": args.disk,
+            "disk_id": did,
+            "disk_size": int(disk["size"]),
+            "preserved": [],
+            "target_part": "",
+            "target_partuuid": "",
+            "efi_part": "",
+            "efi_partuuid": "",
+            "create_from_free": False,
+        }
+
+    # Side-by-side mode: inspect everything and prove ownership
+    preserved = []
+    for ch in children:
+        mps = [m for m in (ch.get("mountpoints") or []) if m]
+        fs_uuid = ch.get("uuid") or ""
+        multi = fs_uuid in btrfs_members and len(btrfs_members[fs_uuid]) > 1
+        preserved.append({
+            "path": ch["path"],
+            "size": int(ch["size"]),
+            "fstype": ch.get("fstype") or "unformatted",
+            "partuuid": ch.get("partuuid") or "",
+            "uuid": fs_uuid,
+            "label": ch.get("label") or "",
+            "mounted": mps,
+            "btrfs_multi": multi,
+        })
+
+    efi_p = find_part(devices, args.efi_part) if args.efi_part else None
+    if not efi_p:
+        raise RuntimeError("Side-by-side mode requires --efi-part <dev|PARTUUID> pointing to the target ESP")
+    if (efi_p.get("fstype") or "").lower() != "vfat":
+        raise RuntimeError(f"EFI partition {efi_p['path']} is not vfat (found {efi_p.get('fstype')})")
+
+    target_part = None
+    create_from_free = False
+    free_region = None
+    if args.target_part:
+        target_part = find_part(devices, args.target_part)
+        if not target_part:
+            raise RuntimeError(f"Target partition {args.target_part} not found")
+        if any(target_part.get("mountpoints") or []):
+            raise RuntimeError(f"SAFETY STOP: target partition {target_part['path']} is currently mounted!")
+        tuuid = target_part.get("uuid") or ""
+        if tuuid in btrfs_members and len(btrfs_members[tuuid]) > 1:
+            raise RuntimeError(f"SAFETY STOP: target partition {target_part['path']} belongs to multi-device Btrfs {tuuid}!")
+        if not args.allow_format_existing and target_part.get("fstype"):
+            raise RuntimeError(
+                f"SAFETY STOP: target partition {target_part['path']} already has filesystem '{target_part['fstype']}'. "
+                "Pass --allow-format-existing only if you explicitly prepared this partition for Alonix."
+            )
+    elif args.create_part_size:
+        req_bytes = parse_size_bytes(args.create_part_size)
+        regions = parted_free_regions(args.disk)
+        for s, e, sz in regions:
+            if sz >= req_bytes and sz >= 8 * 1024 ** 3:
+                free_region = (s, s + req_bytes - 1, req_bytes)
+                create_from_free = True
+                break
+        if not free_region:
+            raise RuntimeError(f"No contiguous free GPT space >= {fmt_sizes(req_bytes)} on {args.disk}")
+    else:
+        raise RuntimeError("Side-by-side mode requires either --target-part or --create-part-size")
+
+    # Remove target_part from preserved list if it was listed
+    if target_part:
+        preserved = [p for p in preserved if p["path"] != target_part["path"]]
+
+    return {
+        "mode": "side-by-side",
+        "disk": args.disk,
+        "disk_id": did,
+        "disk_size": int(disk["size"]),
+        "preserved": preserved,
+        "efi_part": efi_p["path"],
+        "efi_partuuid": efi_p.get("partuuid") or "",
+        "efi_fs_uuid": efi_p.get("uuid") or "",
+        "target_part": target_part["path"] if target_part else "",
+        "target_partuuid": (target_part.get("partuuid") or "") if target_part else "",
+        "create_from_free": create_from_free,
+        "free_region": free_region,
+    }
+
+
+def print_plan(plan: dict) -> None:
+    print(f"=== Alonix Install Plan (mode={plan['mode']}) ===")
+    print(f"Disk: {plan['disk']} (id={plan['disk_id']}, size={fmt_sizes(plan['disk_size'])})")
+    if plan["mode"] == "whole-disk-erase":
+        print("WARNING: WHOLE-DISK ERASE SELECTED — ALL PARTITIONS ON THIS DISK WILL BE DESTROYED.")
+    else:
+        print("Preserved partitions (untouched):")
+        for p in plan["preserved"]:
+            note = " [MULTI-BTRFS]" if p["btrfs_multi"] else ""
+            print(f"  - {p['path']} | {fmt_sizes(p['size'])} | {p['fstype']} | PARTUUID={p['partuuid']}{note}")
+        print(f"Shared/Target EFI: {plan['efi_part']} (PARTUUID={plan['efi_partuuid']})")
+        if plan["create_from_free"]:
+            s, e, sz = plan["free_region"]
+            print(f"Proposed new Alonix partition: {fmt_sizes(sz)} in GPT free space [{s}B..{e}B]")
+        else:
+            print(f"Proposed target Alonix partition: {plan['target_part']} (PARTUUID={plan['target_partuuid']})")
+
+
+def execute_stage(stage: str, args: argparse.Namespace, state: dict) -> None:
+    plan = state["plan"]
     if args.dry_run:
-        print(f"[dry-run] stage={stage} disk={args.disk} repo={args.repo_url}")
+        print(f"[dry-run] stage={stage} mode={plan.get('mode')} disk={args.disk} repo={args.repo_url}")
         return
 
     if stage == "discover":
-        if not Path(args.disk).exists():
-            raise RuntimeError(f"Target disk {args.disk} does not exist")
-        if not Path("/sys/firmware/efi").exists():
-            raise RuntimeError("UEFI firmware is required for this installer path")
+        if not plan:
+            raise RuntimeError("No validated plan available")
+        # Check /mnt is not already occupied by an unrelated filesystem
+        if Path("/mnt").is_mount():
+            raise RuntimeError("SAFETY STOP: /mnt is already mounted by an unrelated filesystem before storage!")
     elif stage == "storage":
-        run(["wipefs", "-af", args.disk])
-        run(["parted", "-s", args.disk, "mklabel", "gpt",
-             "mkpart", "ESP", "fat32", "1MiB", "513MiB", "set", "1", "esp", "on",
-             "mkpart", "root", "btrfs", "513MiB", "100%"])
-        p1 = f"{args.disk}1" if not args.disk[-1].isdigit() else f"{args.disk}p1"
-        p2 = f"{args.disk}2" if not args.disk[-1].isdigit() else f"{args.disk}p2"
-        run(["mkfs.fat", "-F32", p1])
-        run(["mkfs.btrfs", "-f", p2])
+        if plan["mode"] == "whole-disk-erase":
+            run(["wipefs", "-af", args.disk])
+            run(["parted", "-s", args.disk, "mklabel", "gpt",
+                 "mkpart", "ESP", "fat32", "1MiB", "513MiB", "set", "1", "esp", "on",
+                 "mkpart", "root", "btrfs", "513MiB", "100%"])
+            run(["udevadm", "settle"])
+            p1 = f"{args.disk}1" if not args.disk[-1].isdigit() else f"{args.disk}p1"
+            p2 = f"{args.disk}2" if not args.disk[-1].isdigit() else f"{args.disk}p2"
+            run(["mkfs.fat", "-F32", p1])
+            run(["mkfs.btrfs", "-f", p2])
+            plan["efi_part"] = p1
+            plan["target_part"] = p2
+        else:
+            p1 = plan["efi_part"]
+            if plan.get("create_from_free"):
+                before = {ch["path"] for ch in (find_disk(inspect_lsblk(), args.disk).get("children") or [])}
+                s, e, _ = plan["free_region"]
+                run(["parted", "-s", args.disk, "unit", "B", "mkpart", "ALONIX_ROOT", "btrfs", str(s), str(e)])
+                run(["udevadm", "settle"])
+                after = {ch["path"] for ch in (find_disk(inspect_lsblk(), args.disk).get("children") or [])}
+                new_parts = sorted(after - before)
+                if len(new_parts) != 1:
+                    raise RuntimeError(f"Expected 1 new partition, found {new_parts}")
+                p2 = new_parts[0]
+                plan["target_part"] = p2
+                plan["create_from_free"] = False
+            else:
+                p2 = plan["target_part"]
+            run(["mkfs.btrfs", "-f", "-L", "ALONIX_ROOT", p2])
+
+        run(["udevadm", "settle"])
+        plan["target_partuuid"] = capture(["blkid", "-s", "PARTUUID", "-o", "value", p2]).strip()
+        plan["target_fs_uuid"] = capture(["blkid", "-s", "UUID", "-o", "value", p2]).strip()
+        plan["efi_partuuid"] = capture(["blkid", "-s", "PARTUUID", "-o", "value", p1]).strip()
+        plan["efi_fs_uuid"] = capture(["blkid", "-s", "UUID", "-o", "value", p1]).strip()
+
         run(["mount", p2, "/mnt"])
         for sub in ("@", "@home", "@snapshots"):
             run(["btrfs", "subvolume", "create", f"/mnt/{sub}"])
@@ -94,80 +390,176 @@ def execute_stage(stage: str, args: argparse.Namespace) -> None:
             "rofi", "waybar", "pipewire", "wireplumber", "mesa", "seatd", "polkit",
         ]
         run(["pacstrap", "-K", "/mnt", *pkgs])
-        fstab = subprocess.check_output(["genfstab", "-U", "/mnt"], text=True)
+        fstab = capture(["genfstab", "-U", "/mnt"])
         Path("/mnt/etc/fstab").write_text(fstab, encoding="utf-8")
     elif stage == "alonix_pkg":
-        # Fetch signed repo key and install alonix-core inside /mnt
-        # Write under /mnt/root (not /mnt/tmp, which arch-chroot overmounts with tmpfs)
-        key_url = f"{args.repo_url.rstrip('/')}/alonix-lab.asc"
-        key_host = "/mnt/root/alonix-lab.asc"
-        run(["curl", "-fsSL", key_url, "-o", key_host])
-        fpr = subprocess.check_output(
-            ["gpg", "--show-keys", "--with-colons", key_host],
-            text=True,
-        )
-        key_fpr = next(
-            l.split(":")[9] for l in fpr.splitlines() if l.startswith("fpr:")
-        )
-        run(["arch-chroot", "/mnt", "pacman-key", "--add", "/root/alonix-lab.asc"])
-        run(["arch-chroot", "/mnt", "pacman-key", "--lsign-key", key_fpr])
-        Path(key_host).unlink(missing_ok=True)
+        # Anchor trust in an independently verified local keyring (NEVER curl & trust from repo_url!)
+        keyring_path = Path(args.keyring)
+        if not keyring_path.is_file():
+            raise RuntimeError(
+                f"Release keyring {keyring_path} not found! "
+                "Trust must be anchored in installation media or --keyring, never fetched from repo_url."
+            )
+        key_dest = Path("/mnt/root/alonix-trusted.gpg")
+        shutil.copy2(keyring_path, key_dest)
+        fpr_out = capture(["gpg", "--show-keys", "--with-colons", str(key_dest)])
+        fprs = [l.split(":")[9] for l in fpr_out.splitlines() if l.startswith("fpr:")]
+        if not fprs:
+            raise RuntimeError(f"No GPG fingerprints found in {keyring_path}")
+        run(["arch-chroot", "/mnt", "pacman-key", "--add", "/root/alonix-trusted.gpg"])
+        for fpr in fprs:
+            run(["arch-chroot", "/mnt", "pacman-key", "--lsign-key", fpr])
+        key_dest.unlink(missing_ok=True)
+
         pconf = Path("/mnt/etc/pacman.conf")
         txt = pconf.read_text(encoding="utf-8")
-        if "[alonix-lab]" not in txt:
-            txt += f"\n[alonix-lab]\nSigLevel = Required DatabaseOptional\nServer = {args.repo_url}\n"
-            pconf.write_text(txt, encoding="utf-8")
+        # Remove any prior [alonix-lab] stanza cleanly, then write exact configured repo
+        txt = re.sub(r"\n?\[alonix-lab\]\n(?:[^\[]*\n)*", "\n", txt)
+        txt += f"\n[alonix-lab]\nSigLevel = Required DatabaseRequired\nServer = {args.repo_url}\n"
+        pconf.write_text(txt, encoding="utf-8")
         run(["arch-chroot", "/mnt", "pacman", "-Syyu", "--noconfirm", "alonix-core"])
     elif stage == "boot":
-        p2 = f"{args.disk}2" if not args.disk[-1].isdigit() else f"{args.disk}p2"
-        partuuid = subprocess.check_output(["blkid", "-s", "PARTUUID", "-o", "value", p2], text=True).strip()
-        run(["arch-chroot", "/mnt", "bootctl", "install"])
-        Path("/mnt/boot/loader/loader.conf").write_text("default alonix.conf\ntimeout 1\neditor no\n", encoding="utf-8")
-        Path("/mnt/boot/loader/entries/alonix.conf").write_text(
-            f"title   Alonix Linux\nlinux   /vmlinuz-linux\ninitrd  /initramfs-linux.img\n"
+        partuuid = plan["target_partuuid"]
+        if not Path("/mnt/boot/EFI/systemd/systemd-bootx64.efi").is_file():
+            run(["arch-chroot", "/mnt", "bootctl", "--esp-path=/boot", "install", "--no-variables"])
+        entries_dir = Path("/mnt/boot/loader/entries")
+        entries_dir.mkdir(parents=True, exist_ok=True)
+        loader_conf = Path("/mnt/boot/loader/loader.conf")
+        if not loader_conf.is_file():
+            loader_conf.write_text("default alonix.conf\ntimeout 3\n", encoding="utf-8")
+        else:
+            ltxt = loader_conf.read_text(encoding="utf-8")
+            if re.search(r"^default\s+", ltxt, re.M):
+                ltxt = re.sub(r"^default\s+.*", "default alonix.conf", ltxt, flags=re.M)
+            else:
+                ltxt = "default alonix.conf\n" + ltxt
+            loader_conf.write_text(ltxt, encoding="utf-8")
+        (entries_dir / "alonix.conf").write_text(
+            f"title   Alonix Linux\n"
+            f"linux   /vmlinuz-linux\n"
+            f"initrd  /initramfs-linux.img\n"
             f"options root=PARTUUID={partuuid} rootflags=subvol=@ rw quiet\n",
             encoding="utf-8",
         )
+        # Register independent UEFI boot entry on shared or new ESP
+        efi_part = plan["efi_part"]
+        m_num = re.search(r"(\d+)$", efi_part)
+        if m_num and shutil.which("efibootmgr"):
+            subprocess.run([
+                "efibootmgr", "--create",
+                "--disk", args.disk,
+                "--part", m_num.group(1),
+                "--label", "Alonix Linux",
+                "--loader", r"\EFI\systemd\systemd-bootx64.efi",
+            ], check=False)
     elif stage == "first_login":
-        run(["arch-chroot", "/mnt", "bash", "-c",
-             f"echo '{args.hostname}' > /etc/hostname && "
-             f"useradd -m -G wheel,video,render,seat -s /bin/bash {args.username} || true && "
-             f"echo '{args.username} ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/99-{args.username} && "
-             f"chmod 440 /etc/sudoers.d/99-{args.username} && "
-             f"sudo -u {args.username} -H alonix init && "
-             f"systemctl enable NetworkManager sshd seatd"])
+        Path("/mnt/etc/hostname").write_text(f"{args.hostname}\n", encoding="utf-8")
+        passwd_check = subprocess.run(
+            ["arch-chroot", "/mnt", "id", args.username],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        if passwd_check.returncode != 0:
+            run(["arch-chroot", "/mnt", "useradd", "-m", "-G", "wheel", "-s", "/bin/bash", args.username])
+        if args.password_hash:
+            run(["arch-chroot", "/mnt", "usermod", "-p", args.password_hash, args.username])
+        elif args.password:
+            run(["arch-chroot", "/mnt", "chpasswd"], input_text=f"{args.username}:{args.password}\n")
+        else:
+            raise RuntimeError("Production account setup requires --password, --password-hash, or interactive password")
+
+        sudoers = Path(f"/mnt/etc/sudoers.d/10-wheel-alonix")
+        if args.lab_nopasswd:
+            sudoers.write_text("%wheel ALL=(ALL:ALL) NOPASSWD: ALL\n", encoding="utf-8")
+        else:
+            sudoers.write_text("%wheel ALL=(ALL:ALL) ALL\n", encoding="utf-8")
+        sudoers.chmod(0o440)
+        run(["arch-chroot", "/mnt", "systemctl", "enable", "NetworkManager", "sshd", "qemu-guest-agent"])
+        run(["arch-chroot", "/mnt", "su", "-", args.username, "-c", "alonix init && alonix sync-system"])
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--disk", required=True, help="Target block device (e.g. /dev/vda)")
-    ap.add_argument("--repo-url", required=True, help="Alonix signed repository URL")
+    ap = argparse.ArgumentParser(description="Alonix Staged Replayable Installer")
+    ap.add_argument("--mode", choices=["side-by-side", "whole-disk-erase"], required=True)
+    ap.add_argument("--disk", required=True, help="Target disk (e.g. /dev/vda)")
+    ap.add_argument("--target-part", default="", help="Prepared target partition (side-by-side)")
+    ap.add_argument("--create-part-size", default="", help="Create partition of size in free GPT space (e.g. 20G)")
+    ap.add_argument("--allow-format-existing", action="store_true", help="Allow formatting --target-part if it has a filesystem")
+    ap.add_argument("--efi-part", default="", help="Target/shared EFI System Partition (side-by-side)")
+    ap.add_argument("--repo-url", required=True, help="Signed Alonix pacman repo URL")
+    ap.add_argument("--keyring", default=DEFAULT_KEYRING, help="Trusted GPG keyring path (never fetched from repo-url)")
     ap.add_argument("--username", default="alonixuser")
-    ap.add_argument("--hostname", default="alonix-box")
-    ap.add_argument("--state-file", default="/tmp/alonix-install-state.json")
-    ap.add_argument("--resume", action="store_true", help="Resume from last valid checkpoint")
+    ap.add_argument("--password", default="")
+    ap.add_argument("--password-hash", default="")
+    ap.add_argument("--lab-nopasswd", action="store_true", help="Lab fixture only: grant passwordless sudo")
+    ap.add_argument("--hostname", default="alonix")
+    ap.add_argument("--state-file", default="/var/lib/alonix-install/state.json")
+    ap.add_argument("--resume", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--yes", action="store_true", help="Skip interactive confirmation after plan display")
     args = ap.parse_args()
 
-    state_file = Path(args.state_file)
+    if not args.dry_run and not args.password and not args.password_hash:
+        if sys.stdin.isatty():
+            p1 = getpass.getpass(f"Password for {args.username}: ")
+            p2 = getpass.getpass("Confirm password: ")
+            if p1 != p2 or not p1:
+                print("Passwords did not match or were empty.", file=sys.stderr)
+                return 2
+            args.password = p1
+
+    state_file = resolve_state_file(args)
     state = load_state(state_file)
-    dig = input_digest(args)
-    if state.get("input_digest") != dig:
-        state = {"completed": [], "timings": {}, "input_digest": dig}
+    cur_pkg_dig = pkg_digest(args)
+
+    if args.resume and state.get("completed"):
+        # Verify disk identity hasn't changed out from under --disk
+        devices = inspect_lsblk()
+        disk = find_disk(devices, args.disk)
+        if not disk or disk_identity(disk) != state.get("plan", {}).get("disk_id"):
+            print(f"SAFETY STOP: disk at {args.disk} does not match checkpoint disk_id!", file=sys.stderr)
+            return 3
+        if state.get("pkg_digest") != cur_pkg_dig:
+            print("[resume] repo/keyring changed: invalidating alonix_pkg, boot, first_login while keeping storage/pacstrap")
+            state["completed"] = [s for s in state["completed"] if s in ("discover", "storage", "pacstrap")]
+            state["pkg_digest"] = cur_pkg_dig
+            save_state(state_file, state)
+    else:
+        plan = build_plan(args)
+        print_plan(plan)
+        if not args.dry_run and not args.yes:
+            ans = input("Proceed with this exact plan? Type 'YES' to continue: ").strip()
+            if ans != "YES":
+                print("Aborted by user.")
+                return 1
+        state = {
+            "completed": [],
+            "timings": {},
+            "plan": plan,
+            "storage_digest": storage_digest(plan),
+            "pkg_digest": cur_pkg_dig,
+        }
+        save_state(state_file, state)
 
     for stage in STAGES:
-        if args.resume and stage in state["completed"] and verify_postcondition(stage, args):
-            print(f"[resume] skipping completed stage '{stage}' (postcondition verified)")
-            continue
-        t0 = time.monotonic()
+        if args.resume and stage in state["completed"]:
+            if verify_postcondition(stage, args, state):
+                print(f"[resume] skipping completed stage '{stage}' (postcondition verified)")
+                continue
+            print(f"[resume] postcondition failed for '{stage}'; refusing to skip")
+            if stage == "storage":
+                print("SAFETY STOP: storage checkpoint incomplete or wrong mount under /mnt.", file=sys.stderr)
+                return 3
+
         print(f"==> Running stage: {stage}")
-        execute_stage(stage, args)
-        dt = round(time.monotonic() - t0, 2)
-        if stage not in state["completed"]:
-            state["completed"].append(stage)
-        state["timings"][stage] = dt
+        t0 = time.monotonic()
+        execute_stage(stage, args, state)
+        elapsed = round(time.monotonic() - t0, 2)
+        if not verify_postcondition(stage, args, state):
+            raise RuntimeError(f"Postcondition check failed after stage '{stage}'")
+        state["completed"].append(stage)
+        state["timings"][stage] = elapsed
         save_state(state_file, state)
-        print(f"==> Completed stage: {stage} ({dt}s)")
+        print(f"==> Completed stage: {stage} ({elapsed}s)")
 
     print("Alonix staged installation complete.")
     return 0
