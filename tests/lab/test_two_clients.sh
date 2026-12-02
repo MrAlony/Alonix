@@ -122,7 +122,7 @@ PID_B=$!
 wait "$PID_A" "$PID_B"
 
 echo "=== 2. Clean build from committed source -> candidate -> promote stable ==="
-"${ROOT_DIR}/packages/publish-repo.sh" clean-release candidate 0.7.0 1
+"${ROOT_DIR}/packages/publish-repo.sh" clean-release candidate 0.7.1 1
 CAND_SHA="$(python3 -c "import json; print(json.load(open('${CHANNELS_ROOT}/candidate/current/manifest.json'))['sha256'])")"
 OLD_STABLE_GEN="$(readlink "${CHANNELS_ROOT}/stable/current")"
 OLD_PKG="$(python3 -c "import json; print(json.load(open('${CHANNELS_ROOT}/stable/${OLD_STABLE_GEN}/manifest.json'))['package'])")"
@@ -142,7 +142,7 @@ set -euo pipefail
 sudo pacman -Syu --noconfirm
 sudo -u client1 HOME=/home/client1 alonix sync-system
 sudo -u client1 HOME=/home/client1 alonix status
-test "$(pacman -Q alonix-core)" = "alonix-core 0.7.0-1"
+test "$(pacman -Q alonix-core)" = "alonix-core 0.7.1-1"
 EOF
 
 echo "=== 4. Bring offline client C2 back online, catch up via alonix update --apply & assert exact version ==="
@@ -153,7 +153,7 @@ ssh -i "$SSH_KEY" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHosts
 set -euo pipefail
 sudo -u client2 HOME=/home/client2 alonix update --apply
 sudo -u client2 HOME=/home/client2 alonix status
-test "$(pacman -Q alonix-core)" = "alonix-core 0.7.0-1"
+test "$(pacman -Q alonix-core)" = "alonix-core 0.7.1-1"
 EOF
 STABLE_SHA="$(python3 -c "import json; print(json.load(open('${CHANNELS_ROOT}/stable/current/manifest.json'))['sha256'])")"
 test "$CAND_SHA" = "$STABLE_SHA"

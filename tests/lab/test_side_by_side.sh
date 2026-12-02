@@ -155,14 +155,21 @@ DUSKY_INITRD_HASH_BEFORE=$(sha256sum /mnt_dusky/boot/initramfs-linux.img | awk '
 echo "$DUSKY_INITRD_HASH_BEFORE" | sudo tee /tmp/dusky_initrd_hash_before >/dev/null
 
 echo "=== 2. Capture full recovery backup (GPT + ESP + Btrfs send @ & @home) ==="
-sudo mkdir -p /tmp/full_backup
-sudo sgdisk --backup=/tmp/full_backup/gpt.bin /dev/vdb
-sudo tar -cpf /tmp/full_backup/esp.tar -C /mnt_dusky/boot .
+sudo mkdir -p /var/tmp/full_backup
+sudo sgdisk --backup=/var/tmp/full_backup/gpt.bin /dev/vdb
+sudo tar -cpf /var/tmp/full_backup/esp.tar -C /mnt_dusky/boot .
 sudo btrfs subvolume snapshot -r /mnt_dusky /mnt_dusky/@_snap_ro
 sudo btrfs subvolume snapshot -r /mnt_dusky/home /mnt_dusky/home/@home_snap_ro
-sudo btrfs send /mnt_dusky/@_snap_ro -f /tmp/full_backup/root.btrfs
-sudo btrfs send /mnt_dusky/home/@home_snap_ro -f /tmp/full_backup/home.btrfs
+sudo bash -c "btrfs send /mnt_dusky/@_snap_ro | zstd -1 -q -o /var/tmp/full_backup/root.btrfs.zst"
+sudo bash -c "btrfs send /mnt_dusky/home/@home_snap_ro | zstd -1 -q -o /var/tmp/full_backup/home.btrfs.zst"
 sudo btrfs subvolume delete /mnt_dusky/@_snap_ro /mnt_dusky/home/@home_snap_ro
+# Verify backup restorability: test tar ESP listing + btrfs receive into a staging subvolume & check data hash
+tar -tf /var/tmp/full_backup/esp.tar | grep -q 'initramfs-linux.img'
+sudo mkdir -p /mnt_dusky/.restore_test
+sudo bash -c "zstd -dc /var/tmp/full_backup/home.btrfs.zst | btrfs receive /mnt_dusky/.restore_test"
+sha256sum -c <(echo "${DUSKY_DATA_SHA}  /mnt_dusky/.restore_test/@home_snap_ro/dusky_allocated_512m.bin")
+sudo btrfs subvolume delete /mnt_dusky/.restore_test/@home_snap_ro
+sudo rmdir /mnt_dusky/.restore_test
 
 echo "=== 3. Record BEFORE sectors, shrink Btrfs devid 2 by 14G, and shorten vdb7 GPT boundary ==="
 echo "--- BEFORE parted unit s ---"
@@ -256,7 +263,8 @@ wait_ssh alonixadmin "$IP_ALONIX"
 ssh -i "$SSH_KEY" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "alonixadmin@${IP_ALONIX}" "bash -s" <<'EOF'
 set -euo pipefail
 alonix status
-findmnt -n -o SOURCE,UUID / /efi
+findmnt -n -o SOURCE,UUID /
+findmnt -n -o SOURCE,UUID /efi
 ls -d "/lib/modules/$(uname -r)"
 # Rebuild Alonix initramfs (simulates kernel upgrade) -> alonix-esp-sync updates /efi/EFI/alonix/ ONLY
 echo 'AlonixTest!23' | sudo -S mkinitcpio -P
