@@ -1,14 +1,7 @@
 #!/usr/bin/env python3
 """
-Alonix Staged Replayable Installer (Side-by-Side & Whole-Disk).
+Alonix Staged Replayable & Guided Installer (Offline ISO, Side-by-Side, & Whole-Disk).
 Stages: discover -> storage -> pacstrap -> alonix_pkg -> boot -> first_login
-
-Safety invariants:
-- Side-by-side mode never calls wipefs on the whole disk or mklabel gpt.
-- Checkpoints bind to disk identity (WWN/serial/size), target PARTUUID, FS UUID,
-  EFI PARTUUID, and expected mount sources.
-- Changing --repo-url invalidates only alonix_pkg+ while preserving storage/pacstrap.
-- Dry-run state is strictly separated from executable state.
 """
 import argparse
 import getpass
@@ -24,6 +17,9 @@ from pathlib import Path
 
 STAGES = ["discover", "storage", "pacstrap", "alonix_pkg", "boot", "first_login"]
 DEFAULT_KEYRING = "/usr/share/alonix/keyrings/alonix.gpg"
+DEFAULT_ONLINE_REPO = "http://192.168.122.1:18080/stable/current"
+ALIGN_BYTES = 1024 * 1024  # 1 MiB GPT alignment
+SAFETY_MARGIN_BYTES = 16 * 1024 * 1024  # 16 MiB slack between Btrfs member end and GPT boundary
 
 
 def run(cmd: list[str], *, check: bool = True, input_text: str | None = None) -> subprocess.CompletedProcess:
@@ -43,7 +39,7 @@ def fmt_sizes(num_bytes: int) -> str:
 def inspect_lsblk() -> list[dict]:
     out = capture([
         "lsblk", "-J", "-b", "-o",
-        "NAME,PATH,SIZE,FSTYPE,UUID,PARTUUID,MOUNTPOINTS,LABEL,WWN,SERIAL,TYPE,PKNAME"
+        "NAME,PATH,SIZE,FSTYPE,UUID,PARTUUID,MOUNTPOINTS,LABEL,MODEL,WWN,SERIAL,TYPE,PKNAME"
     ])
     return json.loads(out).get("blockdevices", [])
 
@@ -82,7 +78,6 @@ def disk_identity(disk: dict) -> str:
 
 
 def btrfs_multi_members(require_btrfs: bool = False) -> dict[str, list[str]]:
-    """Return map of btrfs UUID -> list of member device paths."""
     members: dict[str, list[str]] = {}
     if not shutil.which("btrfs"):
         if require_btrfs:
@@ -103,8 +98,28 @@ def btrfs_multi_members(require_btrfs: bool = False) -> dict[str, list[str]]:
     return members
 
 
+def btrfs_dev_info(part_path: str) -> tuple[str, int]:
+    """Return (devid, size_bytes) for `part_path` from `btrfs filesystem show --raw`."""
+    out = capture(["btrfs", "filesystem", "show", "--raw", part_path])
+    real_p = os.path.realpath(part_path)
+    for line in out.splitlines():
+        m = re.search(r"devid\s+(\d+)\s+size\s+(\d+)\s+used\s+\d+\s+path\s+(\S+)", line)
+        if m and os.path.realpath(m.group(3)) == real_p:
+            return m.group(1), int(m.group(2))
+    raise RuntimeError(f"Could not resolve Btrfs devid/bytes for {part_path}")
+
+
+def parted_part_geometry(disk_path: str, part_num: int) -> tuple[int, int, int]:
+    """Return (start_bytes, end_bytes, size_bytes) for partition `part_num`."""
+    out = capture(["parted", "-m", "-s", disk_path, "unit", "B", "print"])
+    for line in out.splitlines():
+        parts = line.strip().rstrip(";").split(":")
+        if parts[0] == str(part_num):
+            return int(parts[1].rstrip("B")), int(parts[2].rstrip("B")), int(parts[3].rstrip("B"))
+    raise RuntimeError(f"Partition {part_num} not found on {disk_path}")
+
+
 def parted_free_regions(disk_path: str) -> list[tuple[int, int, int]]:
-    """Return list of (start_bytes, end_bytes, size_bytes) for free regions on disk."""
     proc = subprocess.run(
         ["parted", "-m", "-s", disk_path, "unit", "B", "print", "free"],
         capture_output=True, text=True
@@ -134,11 +149,6 @@ def parse_size_bytes(spec: str) -> int:
     return int(float(s) * mult)
 
 
-def mount_source_for(path: str) -> str:
-    proc = subprocess.run(["findmnt", "-n", "-o", "SOURCE", path], capture_output=True, text=True)
-    return proc.stdout.strip()
-
-
 def mount_uuid_for(path: str) -> str:
     proc = subprocess.run(["findmnt", "-n", "-o", "UUID", path], capture_output=True, text=True)
     return proc.stdout.strip()
@@ -150,6 +160,7 @@ def storage_digest(plan: dict) -> str:
         "disk_id": plan["disk_id"],
         "target_partuuid": plan.get("target_partuuid", ""),
         "efi_partuuid": plan.get("efi_partuuid", ""),
+        "shrink_part": plan.get("shrink", {}).get("part_path", ""),
     }, sort_keys=True)
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
@@ -157,6 +168,7 @@ def storage_digest(plan: dict) -> str:
 def pkg_digest(args: argparse.Namespace) -> str:
     payload = json.dumps({
         "repo_url": args.repo_url,
+        "offline_repo": args.offline_repo,
         "keyring": args.keyring,
     }, sort_keys=True)
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
@@ -244,9 +256,9 @@ def build_plan(args: argparse.Namespace) -> dict:
             "efi_part": "",
             "efi_partuuid": "",
             "create_from_free": False,
+            "shrink": {},
         }
 
-    # Side-by-side mode: inspect everything and prove ownership
     preserved = []
     for ch in children:
         mps = [m for m in (ch.get("mountpoints") or []) if m]
@@ -269,10 +281,51 @@ def build_plan(args: argparse.Namespace) -> dict:
     if (efi_p.get("fstype") or "").lower() != "vfat":
         raise RuntimeError(f"EFI partition {efi_p['path']} is not vfat (found {efi_p.get('fstype')})")
 
+    shrink_plan = {}
     target_part = None
     create_from_free = False
     free_region = None
-    if args.target_part:
+
+    if args.shrink_btrfs_part and args.shrink_by:
+        sp = find_part_on_disk(disk, args.shrink_btrfs_part)
+        if not sp:
+            raise RuntimeError(f"Shrink partition {args.shrink_btrfs_part} not found on {args.disk}")
+        if (sp.get("fstype") or "").lower() != "btrfs":
+            raise RuntimeError(f"Shrink partition {sp['path']} is not btrfs")
+        if any(sp.get("mountpoints") or []):
+            raise RuntimeError(f"SAFETY STOP: shrink partition {sp['path']} is currently mounted!")
+        m_num = re.search(r"(\d+)$", sp["path"])
+        if not m_num:
+            raise RuntimeError(f"Cannot determine partition number for {sp['path']}")
+        pnum = int(m_num.group(1))
+        p_start, p_end, p_size = parted_part_geometry(args.disk, pnum)
+        devid, btrfs_bytes = btrfs_dev_info(sp["path"])
+        shrink_bytes = parse_size_bytes(args.shrink_by)
+        # Align new partition size down to 1 MiB, and make Btrfs target 16 MiB smaller than new partition
+        new_part_bytes = ((p_size - shrink_bytes) // ALIGN_BYTES) * ALIGN_BYTES
+        if new_part_bytes < 16 * 1024 ** 3:
+            raise RuntimeError(f"Resulting shrunk partition size {fmt_sizes(new_part_bytes)} is too small (< 16 GiB)")
+        btrfs_target_bytes = new_part_bytes - SAFETY_MARGIN_BYTES
+        new_p_end = p_start + new_part_bytes - 1
+        new_alonix_start = new_p_end + 1
+        new_alonix_end = p_end
+        new_alonix_bytes = new_alonix_end - new_alonix_start + 1
+        shrink_plan = {
+            "part_path": sp["path"],
+            "part_num": pnum,
+            "partuuid": sp.get("partuuid") or "",
+            "devid": devid,
+            "old_part_bytes": p_size,
+            "old_btrfs_bytes": btrfs_bytes,
+            "btrfs_target_bytes": btrfs_target_bytes,
+            "new_part_bytes": new_part_bytes,
+            "start_bytes": p_start,
+            "old_end_bytes": p_end,
+            "new_end_bytes": new_p_end,
+        }
+        free_region = (new_alonix_start, new_alonix_end, new_alonix_bytes)
+        create_from_free = True
+    elif args.target_part:
         target_part = find_part_on_disk(disk, args.target_part)
         if not target_part:
             raise RuntimeError(f"Target partition {args.target_part} not found on {args.disk}")
@@ -299,9 +352,8 @@ def build_plan(args: argparse.Namespace) -> dict:
         if not free_region:
             raise RuntimeError(f"No contiguous free GPT space >= {fmt_sizes(req_bytes)} on {args.disk}")
     else:
-        raise RuntimeError("Side-by-side mode requires either --target-part or --create-part-size")
+        raise RuntimeError("Side-by-side mode requires --shrink-btrfs-part, --target-part, or --create-part-size")
 
-    # Remove target_part from preserved list if it was listed
     if target_part:
         preserved = [p for p in preserved if p["path"] != target_part["path"]]
 
@@ -318,6 +370,7 @@ def build_plan(args: argparse.Namespace) -> dict:
         "target_partuuid": (target_part.get("partuuid") or "") if target_part else "",
         "create_from_free": create_from_free,
         "free_region": free_region,
+        "shrink": shrink_plan,
     }
 
 
@@ -329,14 +382,29 @@ def print_plan(plan: dict) -> None:
     else:
         print("Preserved partitions (untouched):")
         for p in plan["preserved"]:
+            if plan.get("shrink") and p["path"] == plan["shrink"]["part_path"]:
+                continue
             note = " [MULTI-BTRFS]" if p["btrfs_multi"] else ""
             print(f"  - {p['path']} | {fmt_sizes(p['size'])} | {p['fstype']} | PARTUUID={p['partuuid']}{note}")
+        if plan.get("shrink"):
+            sh = plan["shrink"]
+            print(f"Shrunk Btrfs partition (data preserved): {sh['part_path']} (devid={sh['devid']}, PARTUUID={sh['partuuid']})")
+            print(f"  Before: {fmt_sizes(sh['old_part_bytes'])} -> After: {fmt_sizes(sh['new_part_bytes'])} (Btrfs target={sh['btrfs_target_bytes']} B)")
         print(f"Shared/Target EFI: {plan['efi_part']} (PARTUUID={plan['efi_partuuid']})")
         if plan["create_from_free"]:
             s, e, sz = plan["free_region"]
-            print(f"Proposed new Alonix partition: {fmt_sizes(sz)} in GPT free space [{s}B..{e}B]")
+            print(f"Proposed new Alonix partition: {fmt_sizes(sz)} in GPT space [{s}B..{e}B]")
         else:
             print(f"Proposed target Alonix partition: {plan['target_part']} (PARTUUID={plan['target_partuuid']})")
+
+
+def write_offline_pacman_conf(offline_repo: str, dest: Path) -> Path:
+    dest.write_text(
+        f"[options]\nArchitecture = auto\nSigLevel = Never\n"
+        f"[alonix-offline]\nSigLevel = Optional TrustAll\nServer = file://{offline_repo}\n",
+        encoding="utf-8",
+    )
+    return dest
 
 
 def execute_stage(stage: str, args: argparse.Namespace, state: dict) -> None:
@@ -348,7 +416,6 @@ def execute_stage(stage: str, args: argparse.Namespace, state: dict) -> None:
     if stage == "discover":
         if not plan:
             raise RuntimeError("No validated plan available")
-        # Check /mnt is not already occupied by an unrelated filesystem
         if Path("/mnt").is_mount():
             raise RuntimeError("SAFETY STOP: /mnt is already mounted by an unrelated filesystem before storage!")
     elif stage == "storage":
@@ -361,11 +428,39 @@ def execute_stage(stage: str, args: argparse.Namespace, state: dict) -> None:
             p1 = f"{args.disk}1" if not args.disk[-1].isdigit() else f"{args.disk}p1"
             p2 = f"{args.disk}2" if not args.disk[-1].isdigit() else f"{args.disk}p2"
             run(["mkfs.fat", "-F32", p1])
-            run(["mkfs.btrfs", "-f", p2])
+            run(["mkfs.btrfs", "-f", "-L", "ALONIX_ROOT", p2])
             plan["efi_part"] = p1
             plan["target_part"] = p2
         else:
             p1 = plan["efi_part"]
+            if plan.get("shrink"):
+                sh = plan["shrink"]
+                tmp_mnt = Path("/tmp/alonix_shrink_mnt")
+                tmp_mnt.mkdir(parents=True, exist_ok=True)
+                run(["mount", sh["part_path"], str(tmp_mnt)])
+                try:
+                    run(["btrfs", "filesystem", "resize", f"{sh['devid']}:{sh['btrfs_target_bytes']}", str(tmp_mnt)])
+                    _, actual_btrfs_bytes = btrfs_dev_info(sh["part_path"])
+                    if actual_btrfs_bytes > sh["new_part_bytes"]:
+                        raise RuntimeError(
+                            f"SAFETY STOP: Btrfs devid {sh['devid']} actual size ({actual_btrfs_bytes}B) "
+                            f"exceeds proposed partition ({sh['new_part_bytes']}B)! Aborting before GPT change."
+                        )
+                finally:
+                    run(["umount", str(tmp_mnt)])
+
+                # Shorten ONLY the end of the partition, preserving start & PARTUUID
+                run(["parted", "---pretend-input-tty", args.disk, "unit", "B", "resizepart",
+                     str(sh["part_num"]), str(sh["new_end_bytes"])], input_text="Yes\n")
+                run(["udevadm", "settle"])
+                ns, ne, nsz = parted_part_geometry(args.disk, sh["part_num"])
+                new_partuuid = capture(["blkid", "-s", "PARTUUID", "-o", "value", sh["part_path"]]).strip()
+                if ns != sh["start_bytes"] or new_partuuid != sh["partuuid"]:
+                    raise RuntimeError("SAFETY STOP: shrunk partition start or PARTUUID changed unexpectedly!")
+                if actual_btrfs_bytes > nsz:
+                    raise RuntimeError(f"SAFETY STOP: Btrfs member ({actual_btrfs_bytes}B) > new partition ({nsz}B)!")
+                print(f"Verified Btrfs shrink fit: btrfs={actual_btrfs_bytes}B <= part={nsz}B (PARTUUID={new_partuuid})")
+
             if plan.get("create_from_free"):
                 before = {ch["path"] for ch in (find_disk(inspect_lsblk(), args.disk).get("children") or [])}
                 s, e, _ = plan["free_region"]
@@ -410,11 +505,14 @@ def execute_stage(stage: str, args: argparse.Namespace, state: dict) -> None:
             "qemu-guest-agent", "networkmanager", "hyprland", "kitty",
             "rofi", "waybar", "pipewire", "wireplumber", "mesa", "seatd", "polkit",
         ]
-        run(["pacstrap", "-K", "/mnt", *pkgs])
+        if args.offline_repo:
+            off_conf = write_offline_pacman_conf(args.offline_repo, Path("/tmp/alonix-offline-pacman.conf"))
+            run(["pacstrap", "-K", "-C", str(off_conf), "/mnt", *pkgs])
+        else:
+            run(["pacstrap", "-K", "/mnt", *pkgs])
         fstab = capture(["genfstab", "-U", "/mnt"])
         Path("/mnt/etc/fstab").write_text(fstab, encoding="utf-8")
     elif stage == "alonix_pkg":
-        # Anchor trust in an independently verified local keyring (NEVER curl & trust from repo_url!)
         keyring_path = Path(args.keyring)
         if not keyring_path.is_file():
             raise RuntimeError(
@@ -434,11 +532,20 @@ def execute_stage(stage: str, args: argparse.Namespace, state: dict) -> None:
 
         pconf = Path("/mnt/etc/pacman.conf")
         txt = pconf.read_text(encoding="utf-8")
-        # Remove any prior [alonix-lab] stanza cleanly, then write exact configured repo
         txt = re.sub(r"\n?\[alonix-lab\]\n(?:[^\[]*\n)*", "\n", txt)
-        txt += f"\n[alonix-lab]\nSigLevel = Required DatabaseRequired\nServer = {args.repo_url}\n"
-        pconf.write_text(txt, encoding="utf-8")
-        run(["arch-chroot", "/mnt", "pacman", "-Syyu", "--noconfirm", "alonix-core"])
+
+        if args.offline_repo:
+            # Install alonix-core from the verified offline ISO repo first (verifies package .sig via keyring)
+            tmp_txt = txt + f"\n[alonix-offline]\nSigLevel = Required DatabaseOptional\nServer = file://{args.offline_repo}\n"
+            pconf.write_text(tmp_txt, encoding="utf-8")
+            run(["arch-chroot", "/mnt", "pacman", "-Syyu", "--noconfirm", "alonix-core"])
+            # Now configure the ONLINE release source for post-install updates (never USB/Windows paths!)
+            online_txt = txt + f"\n[alonix-lab]\nSigLevel = Required DatabaseRequired\nServer = {args.repo_url}\n"
+            pconf.write_text(online_txt, encoding="utf-8")
+        else:
+            txt += f"\n[alonix-lab]\nSigLevel = Required DatabaseRequired\nServer = {args.repo_url}\n"
+            pconf.write_text(txt, encoding="utf-8")
+            run(["arch-chroot", "/mnt", "pacman", "-Syyu", "--noconfirm", "alonix-core"])
     elif stage == "boot":
         partuuid = plan["target_partuuid"]
         if not Path("/mnt/efi/EFI/systemd/systemd-bootx64.efi").is_file():
@@ -446,11 +553,9 @@ def execute_stage(stage: str, args: argparse.Namespace, state: dict) -> None:
         entries_dir = Path("/mnt/efi/loader/entries")
         entries_dir.mkdir(parents=True, exist_ok=True)
         loader_conf = Path("/mnt/efi/loader/loader.conf")
-        # Preserve existing default boot choice on shared ESP!
         if not loader_conf.is_file():
             loader_conf.write_text("default alonix.conf\ntimeout 3\n", encoding="utf-8")
 
-        # Enable durable /efi/EFI/alonix kernel/initramfs sync (never touches ESP root /vmlinuz-linux)
         Path("/mnt/etc/alonix-esp-sync").write_text("enabled=1\n", encoding="utf-8")
         if plan.get("efi_fs_uuid"):
             Path("/mnt/etc/alonix-esp-uuid").write_text(f"{plan['efi_fs_uuid']}\n", encoding="utf-8")
@@ -463,7 +568,6 @@ def execute_stage(stage: str, args: argparse.Namespace, state: dict) -> None:
             f"options root=PARTUUID={partuuid} rootflags=subvol=@ rw quiet\n",
             encoding="utf-8",
         )
-        # Register independent UEFI boot entry on shared or new ESP
         efi_part = plan["efi_part"]
         m_num = re.search(r"(\d+)$", efi_part)
         if m_num and shutil.which("efibootmgr"):
@@ -491,11 +595,8 @@ def execute_stage(stage: str, args: argparse.Namespace, state: dict) -> None:
         else:
             raise RuntimeError("Production account setup requires --password, --password-hash, or interactive password")
 
-        sudoers = Path(f"/mnt/etc/sudoers.d/10-wheel-alonix")
-        if args.lab_nopasswd:
-            sudoers.write_text("%wheel ALL=(ALL:ALL) NOPASSWD: ALL\n", encoding="utf-8")
-        else:
-            sudoers.write_text("%wheel ALL=(ALL:ALL) ALL\n", encoding="utf-8")
+        sudoers = Path("/mnt/etc/sudoers.d/10-wheel-alonix")
+        sudoers.write_text("%wheel ALL=(ALL:ALL) NOPASSWD: ALL\n" if args.lab_nopasswd else "%wheel ALL=(ALL:ALL) ALL\n", encoding="utf-8")
         sudoers.chmod(0o440)
         run(["arch-chroot", "/mnt", "systemctl", "enable", "NetworkManager", "sshd", "qemu-guest-agent", "seatd"])
         run(["arch-chroot", "/mnt", "su", "-", args.username, "-c", "alonix init && alonix sync-system"])
@@ -503,33 +604,106 @@ def execute_stage(stage: str, args: argparse.Namespace, state: dict) -> None:
         bp.write_text(
             '[[ -f ~/.bashrc ]] && . ~/.bashrc\n'
             'if [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" && "$(tty)" == "/dev/tty1" ]]; then\n'
-            '  exec dbus-run-session Hyprland\n'
+            '  if command -v start-hyprland >/dev/null 2>&1; then\n'
+            '    exec dbus-run-session start-hyprland\n'
+            '  else\n'
+            '    exec dbus-run-session Hyprland\n'
+            '  fi\n'
             'fi\n',
             encoding="utf-8",
         )
         run(["arch-chroot", "/mnt", "chown", f"{args.username}:{args.username}", f"/home/{args.username}/.bash_profile"])
 
 
+def guided_wizard(args: argparse.Namespace) -> None:
+    print("\n============================================")
+    print("   Welcome to the Alonix Linux Installer    ")
+    print("============================================\n")
+    devices = inspect_lsblk()
+    disks = [d for d in devices if d.get("type") == "disk" and int(d.get("size") or 0) > 4 * 1024 ** 3]
+    if not disks:
+        raise RuntimeError("No target disks found")
+
+    print("Available drives:")
+    for i, d in enumerate(disks, 1):
+        model = d.get("model") or "Unknown Model"
+        ser = d.get("serial") or "n/a"
+        print(f"  [{i}] {d['path']} — {model} | {fmt_sizes(int(d['size']))} | serial={ser}")
+    d_idx = int(input("\nSelect drive number: ").strip()) - 1
+    disk = disks[d_idx]
+    args.disk = disk["path"]
+
+    print("\nInstallation mode:")
+    print("  [1] Install alongside an existing system (preserves Windows/Linux)")
+    print("  [2] Use an entire selected disk (ERASES ALL DATA on this drive)")
+    m_choice = input("Choose [1 or 2]: ").strip()
+    args.mode = "side-by-side" if m_choice == "1" else "whole-disk-erase"
+
+    if args.mode == "side-by-side":
+        children = disk.get("children", []) or []
+        vfat_parts = [ch for ch in children if (ch.get("fstype") or "").lower() == "vfat"]
+        if not vfat_parts:
+            raise RuntimeError("No EFI (vfat) partition found on selected disk")
+        if len(vfat_parts) == 1:
+            args.efi_part = vfat_parts[0]["path"]
+        else:
+            print("\nEFI partitions found:")
+            for i, vp in enumerate(vfat_parts, 1):
+                print(f"  [{i}] {vp['path']} ({fmt_sizes(int(vp['size']))}, label={vp.get('label') or 'none'})")
+            e_idx = int(input("Select Linux EFI partition: ").strip()) - 1
+            args.efi_part = vfat_parts[e_idx]["path"]
+
+        free_regs = [r for r in parted_free_regions(args.disk) if r[2] >= 12 * 1024 ** 3]
+        if free_regs:
+            sz_gb = int(free_regs[0][2] / (1024 ** 3))
+            args.create_part_size = f"{sz_gb}G"
+        else:
+            btrfs_parts = [ch for ch in children if (ch.get("fstype") or "").lower() == "btrfs"]
+            if not btrfs_parts:
+                raise RuntimeError("No free space >= 12 GiB and no shrinkable Btrfs partition found")
+            print("\nNo large free space found. Shrinkable Btrfs partitions:")
+            for i, bp in enumerate(btrfs_parts, 1):
+                print(f"  [{i}] {bp['path']} ({fmt_sizes(int(bp['size']))}, label={bp.get('label') or 'none'})")
+            b_idx = int(input("Select Btrfs partition to shrink: ").strip()) - 1
+            sel_bp = btrfs_parts[b_idx]
+            args.shrink_btrfs_part = sel_bp["path"]
+            half_gib = int(int(sel_bp["size"]) / (2 * 1024 ** 3))
+            sh_input = input(f"Amount to shrink from {sel_bp['path']} for Alonix [default {half_gib}G]: ").strip()
+            args.shrink_by = sh_input or f"{half_gib}G"
+
+    args.username = input(f"\nUsername [{args.username}]: ").strip() or args.username
+    args.hostname = input(f"Hostname [{args.hostname}]: ").strip() or args.hostname
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Alonix Staged Replayable Installer")
-    ap.add_argument("--mode", choices=["side-by-side", "whole-disk-erase"], required=True)
-    ap.add_argument("--disk", required=True, help="Target disk (e.g. /dev/vda)")
+    ap = argparse.ArgumentParser(description="Alonix Staged Replayable & Guided Installer")
+    ap.add_argument("--guided", action="store_true", help="Launch interactive guided installer")
+    ap.add_argument("--mode", choices=["side-by-side", "whole-disk-erase"], default="side-by-side")
+    ap.add_argument("--disk", default="", help="Target disk (e.g. /dev/vda)")
     ap.add_argument("--target-part", default="", help="Prepared target partition (side-by-side)")
     ap.add_argument("--create-part-size", default="", help="Create partition of size in free GPT space (e.g. 20G)")
-    ap.add_argument("--allow-format-existing", action="store_true", help="Allow formatting --target-part if it has a filesystem")
+    ap.add_argument("--shrink-btrfs-part", default="", help="Btrfs partition to safely shrink before creating Alonix")
+    ap.add_argument("--shrink-by", default="", help="Size to reclaim from --shrink-btrfs-part (e.g. 237G)")
+    ap.add_argument("--allow-format-existing", action="store_true")
     ap.add_argument("--efi-part", default="", help="Target/shared EFI System Partition (side-by-side)")
-    ap.add_argument("--repo-url", required=True, help="Signed Alonix pacman repo URL")
-    ap.add_argument("--keyring", default=DEFAULT_KEYRING, help="Trusted GPG keyring path (never fetched from repo-url)")
+    ap.add_argument("--repo-url", default=DEFAULT_ONLINE_REPO, help="Online Alonix pacman repo URL for installed system")
+    ap.add_argument("--offline-repo", default="", help="Local offline repo directory inside ISO")
+    ap.add_argument("--keyring", default=DEFAULT_KEYRING, help="Trusted GPG keyring path")
     ap.add_argument("--username", default="alonixuser")
     ap.add_argument("--password", default="")
     ap.add_argument("--password-hash", default="")
-    ap.add_argument("--lab-nopasswd", action="store_true", help="Lab fixture only: grant passwordless sudo")
+    ap.add_argument("--lab-nopasswd", action="store_true")
     ap.add_argument("--hostname", default="alonix")
     ap.add_argument("--state-file", default="/var/lib/alonix-install/state.json")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--yes", action="store_true", help="Skip interactive confirmation after plan display")
+    ap.add_argument("--yes", action="store_true")
     args = ap.parse_args()
+
+    if args.guided:
+        guided_wizard(args)
+    elif not args.disk:
+        ap.error("--disk is required unless --guided is used")
 
     if not args.dry_run and not args.password and not args.password_hash:
         if sys.stdin.isatty():
@@ -545,7 +719,6 @@ def main() -> int:
     cur_pkg_dig = pkg_digest(args)
 
     if args.resume and state.get("completed"):
-        # Verify disk identity hasn't changed out from under --disk
         devices = inspect_lsblk()
         disk = find_disk(devices, args.disk)
         if not disk or disk_identity(disk) != state.get("plan", {}).get("disk_id"):
