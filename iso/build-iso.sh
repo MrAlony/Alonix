@@ -39,8 +39,10 @@ qemu-img resize "$DISK" 35G
 cp "$BASE_NVRAM" "$NVRAM"
 chmod 644 "$NVRAM"
 
-python3 -m http.server 18098 --bind 192.168.122.1 --directory "$STABLE_REPO" >/dev/null 2>&1 &
+nohup /usr/bin/python3 -m http.server 18098 --bind 192.168.122.1 --directory "$STABLE_REPO" >/tmp/alonix-iso-http.log 2>&1 &
 HTTP_PID=$!
+sleep 1
+curl -fsSI http://192.168.122.1:18098/alonix-lab.db >/dev/null
 
 virt-install \
   --name "$DOM" \
