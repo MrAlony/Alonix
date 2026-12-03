@@ -7,9 +7,13 @@ arch=('x86_64')
 url="https://github.com/akarsh/alonix"
 license=('MIT')
 depends=(
-  'git' 'systemd' 'glibc' 'python' 'python-gobject' 'python-rich'
+  'git' 'systemd' 'glibc' 'python' 'python-gobject' 'python-rich' 'gtk3'
   'hyprland' 'waybar' 'rofi' 'kitty' 'mako' 'awww' 'matugen'
-  'thunar' 'mousepad' 'firefox' 'papirus-icon-theme' 'ttf-jetbrains-mono-nerd'
+  'thunar' 'mousepad' 'firefox' 'papirus-icon-theme'
+  'ttf-jetbrains-mono-nerd' 'ttf-atkinson-hyperlegible' 'ttf-dejavu'
+  'otf-font-awesome' 'noto-fonts' 'noto-fonts-emoji'
+  'networkmanager' 'wpa_supplicant' 'wireless-regdb' 'bluez' 'bluez-utils'
+  'linux-firmware' 'sof-firmware'
   'jq' 'socat' 'grim' 'slurp' 'wl-clipboard' 'cliphist' 'expac' 'fzf'
   'hyprpolkitagent' 'xdg-desktop-portal-hyprland'
   'brightnessctl' 'pamixer' 'playerctl'
@@ -60,6 +64,9 @@ INFO
   install -Dm755 "${ALONIX_SRC_DIR}/integrations/desktop/spotlight" "${pkgdir}/usr/share/alonix/desktop/spotlight"
   install -Dm755 "${ALONIX_SRC_DIR}/integrations/desktop/store" "${pkgdir}/usr/share/alonix/desktop/store"
   install -Dm755 "${ALONIX_SRC_DIR}/integrations/desktop/helper" "${pkgdir}/usr/share/alonix/desktop/helper"
+  install -Dm755 "${ALONIX_SRC_DIR}/integrations/desktop/alonix-wifi" "${pkgdir}/usr/bin/alonix-wifi"
+  install -Dm755 "${ALONIX_SRC_DIR}/integrations/desktop/alonix-welcome" "${pkgdir}/usr/bin/alonix-welcome"
+  install -Dm755 "${ALONIX_SRC_DIR}/integrations/desktop/alonix-updater-ui" "${pkgdir}/usr/bin/alonix-updater-ui"
   install -Dm644 "${ALONIX_SRC_DIR}/integrations/desktop/catalog.toml" "${pkgdir}/usr/share/alonix/desktop/catalog.toml"
   install -Dm644 "${ALONIX_SRC_DIR}/integrations/desktop/actions.toml" "${pkgdir}/usr/share/alonix/desktop/actions.toml"
   ln -s /usr/share/alonix/desktop/spotlight "${pkgdir}/usr/bin/alonix-spotlight"

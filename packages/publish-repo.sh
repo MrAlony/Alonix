@@ -185,8 +185,44 @@ case "$cmd" in
     stage_and_promote_dir "$channel" "$pkg_file" "${pkg_file}.sig" "$pkgver" "$pkgrel" "$git_rev" "$key_fpr"
     ;;
 
+  publish-public)
+    chan="${2:-stable}"
+    src_dir="${REPO_ROOT}/${chan}/current"
+    if [[ ! -d "$src_dir" ]] || [[ ! -f "${src_dir}/manifest.json" ]]; then
+      echo "No active generation in channel '${chan}'" >&2
+      exit 1
+    fi
+    pub_tmp="$(mktemp -d)"
+    trap 'rm -rf "$pub_tmp"' EXIT
+    remote_url="$(git -C "$ROOT_DIR" remote get-url origin)"
+    git clone --depth 1 --branch gh-pages "$remote_url" "$pub_tmp/pages" 2>/dev/null || {
+      git init "$pub_tmp/pages"
+      git -C "$pub_tmp/pages" checkout -b gh-pages
+      git -C "$pub_tmp/pages" remote add origin "$remote_url"
+    }
+    mkdir -p "$pub_tmp/pages/repo/${chan}/current"
+    rm -rf "$pub_tmp/pages/repo/${chan}/current/"*
+    cp -aL "${src_dir}/." "$pub_tmp/pages/repo/${chan}/current/"
+    touch "$pub_tmp/pages/.nojekyll"
+    cat > "$pub_tmp/pages/index.html" <<HTML
+<!doctype html><html><head><meta charset="utf-8"><title>Alonix Signed Package Repository</title></head>
+<body><h1>Alonix Signed Package Repository</h1><p>Stable repo: <code>/Alonix/repo/stable/current</code></p></body></html>
+HTML
+    git -C "$pub_tmp/pages" config user.name "Alonix Release Publisher"
+    git -C "$pub_tmp/pages" config user.email "release@alonix.local"
+    git -C "$pub_tmp/pages" add -A
+    if ! git -C "$pub_tmp/pages" diff --cached --quiet; then
+      git -C "$pub_tmp/pages" commit -m "Publish signed Alonix ${chan} repo ($(python3 -c "import json; print(json.load(open('${src_dir}/manifest.json'))['pkgver']+'-'+json.load(open('${src_dir}/manifest.json'))['pkgrel'])"))"
+      git -C "$pub_tmp/pages" push -u origin gh-pages --force
+    fi
+    if command -v gh >/dev/null 2>&1; then
+      gh api -X POST repos/MrAlony/Alonix/pages -f source='{"branch":"gh-pages","path":"/"}' >/dev/null 2>&1 || true
+    fi
+    echo "Published public signed repo to https://mralony.github.io/Alonix/repo/${chan}/current"
+    ;;
+
   *)
-    echo "usage: $0 {publish <dev|candidate|stable> <ver> <rel> | clean-release <chan> <ver> <rel> | promote <from> <to>}" >&2
+    echo "usage: $0 {publish <dev|candidate|stable> <ver> <rel> | clean-release <chan> <ver> <rel> | promote <from> <to> | publish-public [chan]}" >&2
     exit 1
     ;;
 esac

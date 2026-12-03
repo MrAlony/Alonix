@@ -1,0 +1,246 @@
+#!/usr/bin/python3
+import argparse
+import os
+import subprocess
+import sys
+import threading
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import GLib, Gtk
+
+
+def run_cmd(args, timeout=15):
+    return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+
+
+def detect_wifi_state():
+    """Return (state, detail, networks) without ever logging secrets."""
+    devs = run_cmd(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "dev"])
+    wifi_devs = []
+    for line in devs.stdout.splitlines():
+        parts = line.split(":")
+        if len(parts) >= 3 and parts[1] == "wifi":
+            wifi_devs.append(parts)
+
+    if not wifi_devs:
+        dmesg = run_cmd(["journalctl", "-k", "-b", "--no-pager", "-n", "120"])
+        fw_err = any(
+            k in dmesg.stdout.lower()
+            for k in ("no suitable firmware", "direct firmware load", "regulatory.db")
+        )
+        if fw_err:
+            return (
+                "missing_firmware",
+                "Wireless hardware was detected, but required Wi-Fi firmware is missing. Use Offline Repair or Ethernet/USB tethering.",
+                [],
+            )
+        return (
+            "no_adapter",
+            "No Wi-Fi adapter was detected on this machine.",
+            [],
+        )
+
+    radio = run_cmd(["nmcli", "radio", "wifi"]).stdout.strip().lower()
+    if radio == "disabled":
+        return ("radio_disabled", "Wi-Fi radio is currently turned off.", [])
+
+    scan = run_cmd(
+        ["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list", "--rescan", "yes"],
+        timeout=25,
+    )
+    nets = []
+    seen = set()
+    for line in scan.stdout.splitlines():
+        parts = line.split(":")
+        if len(parts) < 4:
+            continue
+        in_use = parts[0].strip() == "*"
+        ssid = parts[1].strip()
+        if not ssid or ssid in seen:
+            continue
+        seen.add(ssid)
+        sig = parts[2].strip()
+        sec = parts[3].strip() or "Open"
+        nets.append((in_use, ssid, sig, sec))
+
+    if not nets:
+        return ("no_networks", "No Wi-Fi networks were found nearby.", [])
+
+    conn = run_cmd(["nmcli", "networking", "connectivity", "check"]).stdout.strip().lower()
+    active_ssid = next((n[1] for n in nets if n[0]), "")
+    if active_ssid:
+        if conn == "portal":
+            return ("portal", f"Connected to {active_ssid}, but a captive portal login is required.", nets)
+        if conn in ("limited", "none"):
+            return ("no_internet", f"Connected to {active_ssid}, but no internet access is reachable.", nets)
+        return ("connected", f"Connected to {active_ssid} (internet reachable).", nets)
+
+    return ("ready", "Select a network to connect.", nets)
+
+
+class WifiWindow(Gtk.Window):
+    def __init__(self, resume_update=False):
+        super().__init__(title="Alonix Wi-Fi & Network")
+        self.resume_update = resume_update
+        self.set_default_size(520, 560)
+        self.set_border_width(14)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.add(root)
+
+        header = Gtk.Label()
+        header.set_markup("<b>Connect to Wi-Fi</b>")
+        header.set_xalign(0.0)
+        root.pack_start(header, False, False, 0)
+
+        self.status_label = Gtk.Label(label="Scanning for wireless adapters and networks...")
+        self.status_label.set_line_wrap(True)
+        self.status_label.set_xalign(0.0)
+        root.pack_start(self.status_label, False, False, 0)
+
+        self.action_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        root.pack_start(self.action_bar, False, False, 0)
+
+        self.rescan_btn = Gtk.Button(label="Rescan")
+        self.rescan_btn.connect("clicked", lambda *_: self.refresh())
+        self.action_bar.pack_start(self.rescan_btn, False, False, 0)
+
+        self.enable_btn = Gtk.Button(label="Enable Wi-Fi")
+        self.enable_btn.connect("clicked", self.on_enable_wifi)
+        self.action_bar.pack_start(self.enable_btn, False, False, 0)
+
+        self.portal_btn = Gtk.Button(label="Open Portal Login")
+        self.portal_btn.connect("clicked", lambda *_: subprocess.Popen(["firefox", "http://nmcheck.gnome.org"]))
+        self.action_bar.pack_start(self.portal_btn, False, False, 0)
+
+        self.hw_btn = Gtk.Button(label="Open Hardware Report")
+        self.hw_btn.connect("clicked", lambda *_: subprocess.Popen(["kitty", "--hold", "/usr/bin/alonix", "support-report"]))
+        self.action_bar.pack_start(self.hw_btn, False, False, 0)
+
+        self.resume_btn = Gtk.Button(label="Resume Alonix Update")
+        self.resume_btn.connect("clicked", lambda *_: (subprocess.Popen(["/usr/bin/alonix-updater-ui"]), self.close()))
+        self.action_bar.pack_start(self.resume_btn, False, False, 0)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_vexpand(True)
+        self.listbox = Gtk.ListBox()
+        self.listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.listbox.connect("row-activated", self.on_row_activated)
+        scroll.add(self.listbox)
+        root.pack_start(scroll, True, True, 0)
+
+        pw_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.pw_entry = Gtk.Entry()
+        self.pw_entry.set_placeholder_text("Wi-Fi password (masked, never logged)")
+        self.pw_entry.set_visibility(False)
+        self.pw_entry.connect("activate", lambda *_: self.on_connect_clicked())
+        pw_box.pack_start(self.pw_entry, True, True, 0)
+
+        self.show_pw = Gtk.CheckButton(label="Show")
+        self.show_pw.connect("toggled", lambda w: self.pw_entry.set_visibility(w.get_active()))
+        pw_box.pack_start(self.show_pw, False, False, 0)
+
+        self.conn_btn = Gtk.Button(label="Connect")
+        self.conn_btn.connect("clicked", lambda *_: self.on_connect_clicked())
+        pw_box.pack_start(self.conn_btn, False, False, 0)
+        root.pack_start(pw_box, False, False, 0)
+
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        offline_btn = Gtk.Button(label="Continue Offline")
+        offline_btn.connect("clicked", lambda *_: self.close())
+        footer.pack_end(offline_btn, False, False, 0)
+        root.pack_start(footer, False, False, 0)
+
+        self.refresh()
+
+    def refresh(self):
+        self.rescan_btn.set_sensitive(False)
+        self.status_label.set_text("Scanning wireless networks...")
+        threading.Thread(target=self._worker_refresh, daemon=True).start()
+
+    def _worker_refresh(self):
+        state, detail, nets = detect_wifi_state()
+        GLib.idle_add(self._apply_state, state, detail, nets)
+
+    def _apply_state(self, state, detail, nets):
+        self.rescan_btn.set_sensitive(True)
+        self.status_label.set_text(detail)
+        self.enable_btn.set_visible(state == "radio_disabled")
+        self.portal_btn.set_visible(state == "portal")
+        self.hw_btn.set_visible(state == "missing_firmware")
+        self.resume_btn.set_visible(state == "connected" and self.resume_update)
+
+        for child in self.listbox.get_children():
+            self.listbox.remove(child)
+        for in_use, ssid, sig, sec in nets:
+            row = Gtk.ListBoxRow()
+            row.ssid = ssid
+            row.sec = sec
+            lbl = Gtk.Label(
+                label=f"{'● ' if in_use else '  '}{ssid}   ({sig}% | {sec})",
+                xalign=0.0,
+            )
+            lbl.set_margin_top(6)
+            lbl.set_margin_bottom(6)
+            lbl.set_margin_start(8)
+            row.add(lbl)
+            self.listbox.add(row)
+        self.listbox.show_all()
+        return False
+
+    def on_enable_wifi(self, *_):
+        run_cmd(["nmcli", "radio", "wifi", "on"])
+        self.refresh()
+
+    def on_row_activated(self, *_):
+        self.pw_entry.grab_focus()
+
+    def on_connect_clicked(self):
+        row = self.listbox.get_selected_row()
+        if not row:
+            self.status_label.set_text("Select a Wi-Fi network from the list first.")
+            return
+        ssid = row.ssid
+        pw = self.pw_entry.get_text()
+        self.pw_entry.set_text("")
+        self.conn_btn.set_sensitive(False)
+        self.status_label.set_text(f"Connecting to {ssid}...")
+        threading.Thread(target=self._worker_connect, args=(ssid, pw), daemon=True).start()
+
+    def _worker_connect(self, ssid, pw):
+        cmd = ["nmcli", "dev", "wifi", "connect", ssid]
+        if pw:
+            cmd.extend(["password", pw])
+        res = run_cmd(cmd, timeout=30)
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or "").lower()
+            if "secrets" in err or "password" in err or "802-11-wireless-security" in err:
+                msg = f"Authentication failed for {ssid}. Check the password and try again."
+            else:
+                msg = f"Could not connect to {ssid}: {(res.stderr or res.stdout).strip()}"
+            GLib.idle_add(self._connect_done, msg)
+            return
+        state, detail, nets = detect_wifi_state()
+        GLib.idle_add(self._apply_state, state, detail, nets)
+        GLib.idle_add(self._connect_done, detail)
+
+    def _connect_done(self, msg):
+        self.conn_btn.set_sensitive(True)
+        self.status_label.set_text(msg)
+        return False
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Alonix Wi-Fi & Network Manager")
+    ap.add_argument("--resume-update", action="store_true")
+    args = ap.parse_args()
+    win = WifiWindow(resume_update=args.resume_update)
+    win.connect("destroy", Gtk.main_quit)
+    win.show_all()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

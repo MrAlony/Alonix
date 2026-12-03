@@ -20,6 +20,9 @@ hl.on("hyprland.start", function()
     -- shutdown. No-op without TLP, without a saved choice, or when "auto" was chosen.
     hl.exec_cmd("$HOME/user_scripts/battery/tlp/tlp_mode_toggle.sh restore")
 
+    -- --- Alonix First-Run Welcome (exits immediately if dismissed) ---
+    hl.exec_cmd("/usr/bin/alonix-welcome --startup")
+
     -- hl.exec_cmd("$HOME/user_scripts/hypr/layout_notify.sh") -- Keyboard Layout Notify
 
     -- --- CLIPBOARD MANAGER (Systemd Managed) ---

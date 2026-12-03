@@ -14,10 +14,13 @@ pub struct SourceStatus {
 pub fn check_updates() -> Vec<SourceStatus> {
     let mut results = Vec::new();
 
-    // 1. Alonix repository packages (via pacman -Qu on alonix-* or checkupdates)
-    results.push(check_pacman_updates());
+    // 1. Alonix Release Source (independent of Arch core/extra)
+    results.push(check_alonix_release_source());
 
-    // 2. Third-party / AUR (only if paru is installed; optional)
+    // 2. Arch repository packages (via checkupdates / pacman -Qu)
+    results.push(check_arch_updates());
+
+    // 3. Third-party / AUR (only if paru is installed; optional)
     if Command::new("which").arg("paru").output().map(|o| o.status.success()).unwrap_or(false) {
         results.push(SourceStatus {
             origin: "Third-Party / AUR (paru)",
@@ -37,7 +40,85 @@ pub fn check_updates() -> Vec<SourceStatus> {
     results
 }
 
-fn check_pacman_updates() -> SourceStatus {
+fn alonix_repo_server() -> Option<String> {
+    if std::path::Path::new("/etc/alonix/repo-pending").exists() {
+        return None;
+    }
+    let conf = std::fs::read_to_string("/etc/pacman.conf").ok()?;
+    let mut in_alonix = false;
+    for line in conf.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            in_alonix = t == "[alonix-lab]" || t == "[alonix]";
+            continue;
+        }
+        if in_alonix && !t.starts_with('#') {
+            if let Some(rest) = t.strip_prefix("Server") {
+                if let Some(url) = rest.trim_start().strip_prefix('=') {
+                    return Some(url.trim().to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn check_alonix_release_source() -> SourceStatus {
+    let Some(server) = alonix_repo_server() else {
+        return SourceStatus {
+            origin: "Alonix Release Source",
+            available: false,
+            packages: Vec::new(),
+            detail: "Alonix update source is not configured (/etc/alonix/repo-pending). Configure [alonix-lab] in /etc/pacman.conf or apply the offline repair bundle.".to_string(),
+        };
+    };
+
+    if server.starts_with("http://") || server.starts_with("https://") {
+        let probe_url = format!("{}/alonix-lab.db", server.trim_end_matches('/'));
+        let probe = Command::new("curl")
+            .args(["-fsSI", "--max-time", "8", &probe_url])
+            .output();
+        match probe {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                return SourceStatus {
+                    origin: "Alonix Release Source",
+                    available: false,
+                    packages: Vec::new(),
+                    detail: format!("Alonix endpoint unreachable ({server}): {err}. Connect to Wi-Fi or retry."),
+                };
+            }
+            Err(e) => {
+                return SourceStatus {
+                    origin: "Alonix Release Source",
+                    available: false,
+                    packages: Vec::new(),
+                    detail: format!("Failed to reach Alonix endpoint ({server}): {e}"),
+                };
+            }
+        }
+    }
+
+    let out = Command::new("checkupdates").output().or_else(|_| Command::new("pacman").arg("-Qu").output());
+    let alonix_pkgs: Vec<String> = match out {
+        Ok(o) if o.status.success() || o.status.code() == Some(2) => String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| l.starts_with("alonix-"))
+            .collect(),
+        _ => Vec::new(),
+    };
+
+    SourceStatus {
+        origin: "Alonix Release Source",
+        available: true,
+        packages: alonix_pkgs,
+        detail: format!("Signed Alonix endpoint reachable: {server}"),
+    }
+}
+
+fn check_arch_updates() -> SourceStatus {
     // Prefer `checkupdates` (non-invasive); fall back to `pacman -Qu`
     let out = Command::new("checkupdates").output().or_else(|_| {
         Command::new("pacman").arg("-Qu").output()
@@ -49,30 +130,30 @@ fn check_pacman_updates() -> SourceStatus {
             let pkgs: Vec<String> = stdout
                 .lines()
                 .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty())
+                .filter(|l| !l.is_empty() && !l.starts_with("alonix-"))
                 .collect();
             SourceStatus {
-                origin: "Arch & Alonix Repositories (pacman)",
+                origin: "Arch Repositories (core/extra)",
                 available: true,
                 packages: pkgs,
-                detail: "Repository check succeeded.".to_string(),
+                detail: "Arch repository check succeeded.".to_string(),
             }
         }
         Ok(o) => {
             let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
             SourceStatus {
-                origin: "Arch & Alonix Repositories (pacman)",
+                origin: "Arch Repositories (core/extra)",
                 available: false,
                 packages: Vec::new(),
                 detail: if stderr.is_empty() {
-                    "Update check failed. Recovery: retry `sudo pacman -Sy`, inspect `/etc/pacman.conf`, or restore previous package cache.".to_string()
+                    "Arch update check failed. Recovery: retry `sudo pacman -Sy`, inspect `/etc/pacman.conf`, or check Wi-Fi.".to_string()
                 } else {
                     format!("{stderr} | Recovery: retry, inspect repo signature/network, or restore prior checkpoint.")
                 },
             }
         }
         Err(e) => SourceStatus {
-            origin: "Arch & Alonix Repositories (pacman)",
+            origin: "Arch Repositories (core/extra)",
             available: false,
             packages: Vec::new(),
             detail: format!("Failed to invoke pacman/checkupdates: {e}"),
@@ -81,6 +162,18 @@ fn check_pacman_updates() -> SourceStatus {
 }
 
 pub fn apply_system_updates(paths: &AlonixPaths) -> io::Result<String> {
+    if alonix_repo_server().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "Alonix release source is not configured (/etc/alonix/repo-pending). Configure [alonix-lab] or apply offline repair first.",
+        ));
+    }
+    if std::path::Path::new("/var/lib/pacman/db.lck").exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "Package manager is busy (/var/lib/pacman/db.lck exists). Wait for the other operation to finish or remove a stale lock.",
+        ));
+    }
     let status = Command::new("sudo")
         .args(["pacman", "-Syu", "--noconfirm"])
         .status()?;

@@ -20,12 +20,20 @@ keywords = "store Arch AUR packages check updates"
 argv = ["/usr/bin/alonix-store", "--updates"]
 
 [actions.alonix_update]
-group = ["Software"]
+group = ["Alonix", "Software"]
 label = "Update Alonix"
 icon = "software-update-available"
 keywords = "system configuration update alonix packages"
-argv = ["kitty", "--hold", "/usr/bin/alonix-desktop-helper", "update-alonix"]
-requires = ["/usr/bin/alonix"]
+argv = ["/usr/bin/alonix-updater-ui"]
+requires = ["/usr/bin/alonix-updater-ui"]
+
+[actions.alonix_welcome]
+group = ["Alonix", "System"]
+label = "Welcome & Getting Started"
+icon = "help-about"
+keywords = "welcome help onboarding wifi settings update"
+argv = ["/usr/bin/alonix-welcome"]
+requires = ["/usr/bin/alonix-welcome"]
 
 [actions.alonix_status]
 group = ["System"]
@@ -58,11 +66,12 @@ keywords = "monitors theme scale animations shader"
 argv = ["~/user_scripts/rofi/system_menu.sh", "display"]
 
 [actions.network]
-group = ["System"]
+group = ["Alonix", "System"]
 label = "Network and Wi-Fi"
 icon = "network-wireless"
 keywords = "wifi wireless ethernet vpn internet"
-argv = ["~/user_scripts/rofi/system_menu.sh", "network"]
+argv = ["/usr/bin/alonix-wifi"]
+requires = ["/usr/bin/alonix-wifi"]
 
 [actions.wallpaper]
 group = ["System", "Appearance"]

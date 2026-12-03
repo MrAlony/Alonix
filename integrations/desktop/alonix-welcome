@@ -1,0 +1,97 @@
+#!/usr/bin/python3
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+
+MARKER = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "alonix" / "welcome-dismissed"
+
+
+class WelcomeWindow(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Welcome to Alonix Linux")
+        self.set_default_size(520, 440)
+        self.set_border_width(18)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self.add(root)
+
+        title = Gtk.Label()
+        title.set_markup("<span size='x-large' weight='bold'>Welcome to Alonix Linux</span>")
+        title.set_xalign(0.0)
+        root.pack_start(title, False, False, 0)
+
+        sub = Gtk.Label(
+            label="Quick actions to get connected, open apps, customize settings, and keep Alonix updated.\n"
+                  "Tip: Press Super+Space anytime to open Spotlight."
+        )
+        sub.set_line_wrap(True)
+        sub.set_xalign(0.0)
+        root.pack_start(sub, False, False, 0)
+
+        actions = [
+            ("Connect to Wi-Fi", "Scan and join a wireless network", ["/usr/bin/alonix-wifi"]),
+            ("Open Apps (Spotlight)", "Search apps, tools, and system actions (Super+Space)", ["/usr/bin/alonix-spotlight"]),
+            ("Settings (Alonix Center)", "Display, audio, appearance, power, and system settings", ["/usr/bin/alonix-center"]),
+            ("Update Alonix", "Check signed Alonix and Arch updates", ["/usr/bin/alonix-updater-ui"]),
+            ("Get Help & Hardware Report", "View Alonix version, GPU, cooling, and hardware status", ["kitty", "--hold", "/usr/bin/alonix", "support-report"]),
+        ]
+
+        for label, desc, argv in actions:
+            btn = Gtk.Button()
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            box.set_margin_top(4)
+            box.set_margin_bottom(4)
+            l1 = Gtk.Label(xalign=0.0)
+            l1.set_markup(f"<b>{GLib_escape(label)}</b>")
+            l2 = Gtk.Label(label=desc, xalign=0.0)
+            box.add(l1)
+            box.add(l2)
+            btn.add(box)
+            btn.connect("clicked", lambda _w, cmd=argv: subprocess.Popen(cmd))
+            root.pack_start(btn, False, False, 0)
+
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.dont_show = Gtk.CheckButton(label="Don't show automatically at startup")
+        self.dont_show.set_active(MARKER.exists())
+        footer.pack_start(self.dont_show, True, True, 0)
+
+        close_btn = Gtk.Button(label="Close")
+        close_btn.connect("clicked", self.on_close)
+        footer.pack_end(close_btn, False, False, 0)
+        root.pack_end(footer, False, False, 0)
+
+    def on_close(self, *_):
+        if self.dont_show.get_active():
+            MARKER.parent.mkdir(parents=True, exist_ok=True)
+            MARKER.write_text("dismissed=1\n", encoding="utf-8")
+        elif MARKER.exists():
+            MARKER.unlink(missing_ok=True)
+        self.close()
+
+
+def GLib_escape(text):
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Alonix First-Run Welcome")
+    ap.add_argument("--startup", action="store_true", help="Exit immediately if user dismissed startup welcome")
+    args = ap.parse_args()
+    if args.startup and MARKER.exists():
+        return 0
+    win = WelcomeWindow()
+    win.connect("destroy", Gtk.main_quit)
+    win.show_all()
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

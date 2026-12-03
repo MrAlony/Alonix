@@ -17,12 +17,36 @@ from pathlib import Path
 
 STAGES = ["discover", "storage", "pacstrap", "alonix_pkg", "boot", "first_login"]
 DEFAULT_KEYRING = "/usr/share/alonix/keyrings/alonix.gpg"
-DEFAULT_ONLINE_REPO = ""  # Pending physical release hosting unless configured via --repo-url
+DEFAULT_ONLINE_REPO = "https://mralony.github.io/Alonix/repo/stable/current"
 ALIGN_BYTES = 1024 * 1024  # 1 MiB GPT alignment
 SAFETY_MARGIN_BYTES = 16 * 1024 * 1024  # 16 MiB slack between Btrfs member end and GPT boundary
+LOG_PATH = Path("/var/log/alonix-install.log")
+QUIET_LOG = False
+
+
+def clear_screen() -> None:
+    if sys.stdout.isatty():
+        sys.stdout.write("\033[2J\033[H")
+        sys.stdout.flush()
+
+
+def screen_header(title: str, subtitle: str = "") -> None:
+    clear_screen()
+    cols = min(76, max(52, shutil.get_terminal_size((72, 24)).columns - 2))
+    print("=" * cols)
+    print(f"  {title}")
+    if subtitle:
+        print(f"  {subtitle}")
+    print("=" * cols + "\n")
 
 
 def run(cmd: list[str], *, check: bool = True, input_text: str | None = None) -> subprocess.CompletedProcess:
+    if QUIET_LOG:
+        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with LOG_PATH.open("a", encoding="utf-8") as lf:
+            lf.write(f"\n$ {' '.join(cmd)}\n")
+            lf.flush()
+            return subprocess.run(cmd, check=check, text=True, input=input_text, stdout=lf, stderr=subprocess.STDOUT)
     return subprocess.run(cmd, check=check, text=True, input=input_text)
 
 
@@ -616,9 +640,13 @@ def execute_stage(stage: str, args: argparse.Namespace, state: dict) -> None:
             )
     elif stage == "pacstrap":
         pkgs = [
-            "base", "linux", "btrfs-progs", "efibootmgr", "git", "sudo", "openssh",
-            "qemu-guest-agent", "networkmanager", "hyprland", "kitty",
-            "rofi", "waybar", "pipewire", "wireplumber", "mesa", "seatd", "polkit",
+            "base", "linux", "linux-firmware", "wireless-regdb", "sof-firmware",
+            "btrfs-progs", "efibootmgr", "git", "sudo", "openssh",
+            "qemu-guest-agent", "networkmanager", "wpa_supplicant", "bluez", "bluez-utils",
+            "hyprland", "kitty", "rofi", "waybar", "pipewire", "wireplumber",
+            "mesa", "seatd", "polkit", "gtk3",
+            "ttf-atkinson-hyperlegible", "ttf-dejavu", "otf-font-awesome",
+            "noto-fonts", "noto-fonts-emoji",
         ]
         if args.offline_repo:
             off_conf = write_offline_pacman_conf(args.offline_repo, Path("/tmp/alonix-offline-pacman.conf"))
@@ -715,15 +743,23 @@ def execute_stage(stage: str, args: argparse.Namespace, state: dict) -> None:
                 if line.startswith("BootOrder:"):
                     old_order = line.split(":", 1)[1].strip()
                     break
-            subprocess.run([
+            cr = subprocess.run([
                 "efibootmgr", "--create",
                 "--disk", args.disk,
                 "--part", m_num.group(1),
                 "--label", "Alonix Linux",
                 "--loader", r"\EFI\systemd\systemd-bootx64.efi",
-            ], check=False)
+            ], capture_output=True, text=True)
+            if cr.returncode != 0:
+                print(f"Warning: efibootmgr --create returned {cr.returncode}: {cr.stderr.strip()}")
             if old_order:
-                subprocess.run(["efibootmgr", "-o", old_order], check=False)
+                subprocess.run(["efibootmgr", "-o", old_order], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            detected = detect_installed_firmware_bootnum(plan.get("efi_partuuid", ""))
+            plan["firmware_bootnum"] = detected or ""
+            if detected:
+                print(f"Verified UEFI firmware entry Boot{detected} -> PARTUUID={plan.get('efi_partuuid')}")
+            else:
+                print(f"Warning: could not verify firmware entry for PARTUUID={plan.get('efi_partuuid')}; F12 fallback may be needed.")
     elif stage == "first_login":
         Path("/mnt/etc/hostname").write_text(f"{args.hostname}\n", encoding="utf-8")
         passwd_check = subprocess.run(
@@ -744,7 +780,7 @@ def execute_stage(stage: str, args: argparse.Namespace, state: dict) -> None:
         sudoers = Path("/mnt/etc/sudoers.d/10-wheel-alonix")
         sudoers.write_text("%wheel ALL=(ALL:ALL) NOPASSWD: ALL\n" if args.lab_nopasswd else "%wheel ALL=(ALL:ALL) ALL\n", encoding="utf-8")
         sudoers.chmod(0o440)
-        run(["arch-chroot", "/mnt", "systemctl", "enable", "NetworkManager", "sshd", "qemu-guest-agent", "seatd"])
+        run(["arch-chroot", "/mnt", "systemctl", "enable", "NetworkManager", "bluetooth", "sshd", "qemu-guest-agent", "seatd"])
         run(["arch-chroot", "/mnt", "su", "-", args.username, "-c", "alonix init && alonix sync-system"])
         bp = Path(f"/mnt/home/{args.username}/.bash_profile")
         bp.write_text(
@@ -831,10 +867,26 @@ def active_live_disk() -> str:
     return ""
 
 
+def detect_installed_firmware_bootnum(efi_partuuid: str) -> str:
+    """Detect UEFI BootXXXX entry matching target ESP PARTUUID and systemd-boot/BOOTX64 loader."""
+    if not efi_partuuid or not shutil.which("efibootmgr"):
+        return ""
+    res = subprocess.run(["efibootmgr", "-v"], capture_output=True, text=True)
+    if res.returncode != 0:
+        return ""
+    pu = efi_partuuid.lower()
+    for line in res.stdout.splitlines():
+        m = re.match(r"^Boot([0-9A-Fa-f]{4})\*?\s+", line)
+        if not m:
+            continue
+        low = line.lower()
+        if pu in low and ("systemd-bootx64.efi" in low or "bootx64.efi" in low):
+            return m.group(1).upper()
+    return ""
+
+
 def guided_wizard(args: argparse.Namespace) -> None:
-    print("\n============================================")
-    print("   Welcome to the Alonix Linux Installer    ")
-    print("============================================\n")
+    screen_header("Alonix Linux Installer", "Select a target drive and installation mode.")
     devices = inspect_lsblk()
     live_disk = active_live_disk()
     disks = [
@@ -846,7 +898,7 @@ def guided_wizard(args: argparse.Namespace) -> None:
     if not disks:
         raise RuntimeError("No target disks found (installation medium excluded)")
 
-    print("Available target drives:")
+    print("Step 1 — Target Drive (live USB excluded):")
     for i, d in enumerate(disks, 1):
         model = d.get("model") or "Unknown Model"
         ser = d.get("serial") or "n/a"
@@ -855,19 +907,21 @@ def guided_wizard(args: argparse.Namespace) -> None:
     disk = disks[d_idx]
     args.disk = disk["path"]
 
-    print("\nInstallation mode:")
+    screen_header("Alonix Linux Installer", f"Target drive: {args.disk} ({fmt_sizes(int(disk['size']))})")
+    print("Step 2 — Installation Mode:")
     print("  [1] Install alongside an existing system (preserves Windows/Linux)")
     print("  [2] Use an entire selected disk (ERASES ALL DATA on this drive)")
-    m_choice = prompt_choice("Choose [1 or 2]: ", 2)
+    m_choice = prompt_choice("\nChoose [1 or 2]: ", 2)
     args.mode = "side-by-side" if m_choice == 1 else "whole-disk-erase"
 
     if args.mode == "side-by-side":
         children = disk.get("children", []) or []
-        print("\nEFI partition strategy:")
+        screen_header("Alonix Linux Installer", "Step 3 — Boot Partition (EFI)")
         print("  [1] Create a dedicated Alonix EFI partition (1 GiB ALONIX_EFI + ALONIX_ROOT) [default]")
+        print("      Keeps Windows and any existing Linux EFI partitions completely separate.")
         print("  [2] Use an existing EFI System Partition")
         while True:
-            raw_efi = input("Choose [1 or 2, default 1]: ").strip()
+            raw_efi = input("\nChoose [1 or 2, default 1]: ").strip()
             if raw_efi in ("", "1", "2"):
                 efi_choice = 1 if raw_efi in ("", "1") else 2
                 break
@@ -928,7 +982,98 @@ def guided_wizard(args: argparse.Namespace) -> None:
     args.hostname = input(f"Hostname [{args.hostname}]: ").strip() or args.hostname
 
 
+def guided_post_menu(kind: str, *, error_msg: str = "", plan: dict | None = None, state: dict | None = None, args: argparse.Namespace | None = None) -> int:
+    """Explicit completion, cancellation, and failure recovery screens for --guided."""
+    if kind == "cancelled":
+        screen_header("Installation Cancelled", "No changes were made to your disk.")
+        print("  [1] Restart installer")
+        print("  [2] Reboot computer")
+        print("  [3] Shut down computer")
+        print("  [4] Open advanced shell")
+        c = prompt_choice("\nChoose [1-4]: ", 4)
+        if c == 1:
+            os.execv(sys.executable, [sys.executable, *sys.argv])
+        if c == 2:
+            subprocess.run(["systemctl", "reboot"], check=False)
+            return 0
+        if c == 3:
+            subprocess.run(["systemctl", "poweroff"], check=False)
+            return 0
+        os.execv("/bin/bash", ["/bin/bash", "-l"])
+
+    if kind == "failed":
+        completed = (state or {}).get("completed", [])
+        screen_header("Alonix Installation Failed", f"Error: {error_msg}")
+        print(f"Completed stages: {', '.join(completed) if completed else 'none'}")
+        print(f"Diagnostic log:   {LOG_PATH}")
+        while True:
+            print("\n  [1] View details (last 30 log lines)")
+            print("  [2] Retry failed stage (resumes safely; never re-runs completed partitioning)")
+            print("  [3] Open advanced shell")
+            print("  [4] Shut down computer")
+            c = prompt_choice("\nChoose [1-4]: ", 4)
+            if c == 1:
+                if LOG_PATH.is_file():
+                    lines = LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines()
+                    print("\n--- Last 30 log lines ---")
+                    print("\n".join(lines[-30:]))
+                else:
+                    print("\nNo log file recorded yet.")
+            elif c == 2:
+                return 10  # signal retry --resume
+            elif c == 3:
+                os.execv("/bin/bash", ["/bin/bash", "-l"])
+            else:
+                subprocess.run(["systemctl", "poweroff"], check=False)
+                return 1
+
+    # kind == "success"
+    boot_num = (plan or {}).get("firmware_bootnum") or detect_installed_firmware_bootnum((plan or {}).get("efi_partuuid", ""))
+    screen_header("Alonix is installed", "Your system is ready to boot.")
+    if plan and plan.get("target_part"):
+        print(f"  Root partition: {plan['target_part']} (PARTUUID={plan.get('target_partuuid', '')})")
+    if plan and plan.get("efi_part"):
+        print(f"  EFI partition:  {plan['efi_part']} (PARTUUID={plan.get('efi_partuuid', '')})")
+    if boot_num:
+        print(f"  Firmware entry: Boot{boot_num} (verified)")
+    else:
+        print("  Firmware entry: Not automatically verified — use F12 boot menu if needed.")
+    print("\n  [1] Restart into Alonix [default]")
+    print("  [2] Shut down")
+    print("  [3] View installation log")
+    print("  [4] Open advanced shell")
+    while True:
+        raw = input("\nChoose [1-4, Enter=1]: ").strip()
+        if raw in ("", "1", "2", "3", "4"):
+            c = 1 if raw in ("", "1") else int(raw)
+        else:
+            print(f"Invalid selection '{raw}'. Please enter 1 to 4.")
+            continue
+        if c == 3:
+            if LOG_PATH.is_file():
+                lines = LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines()
+                print("\n--- Last 30 log lines ---")
+                print("\n".join(lines[-30:]))
+            else:
+                print("\nNo log file recorded.")
+            continue
+        if c == 4:
+            os.execv("/bin/bash", ["/bin/bash", "-l"])
+        if c == 2:
+            subprocess.run(["systemctl", "poweroff"], check=False)
+            return 0
+        # Restart into Alonix
+        if boot_num and shutil.which("efibootmgr"):
+            subprocess.run(["efibootmgr", "-n", boot_num], check=False)
+        else:
+            print("\nNote: Could not set one-time boot automatically. Use F12 at startup and select the Alonix disk/EFI entry.")
+            input("Press Enter to reboot now...")
+        subprocess.run(["systemctl", "reboot"], check=False)
+        return 0
+
+
 def main() -> int:
+    global QUIET_LOG
     ap = argparse.ArgumentParser(description="Alonix Staged Replayable & Guided Installer")
     ap.add_argument("--guided", action="store_true", help="Launch interactive guided installer")
     ap.add_argument("--mode", choices=["side-by-side", "whole-disk-erase"], default="side-by-side")
@@ -957,6 +1102,7 @@ def main() -> int:
     args = ap.parse_args()
 
     if args.guided:
+        QUIET_LOG = True
         guided_wizard(args)
     elif not args.disk:
         ap.error("--disk is required unless --guided is used")
@@ -987,11 +1133,15 @@ def main() -> int:
             save_state(state_file, state)
     else:
         plan = build_plan(args)
+        if args.guided:
+            screen_header("Review Installation Plan (Before -> After)", "No disk changes have been made yet.")
         print_plan(plan)
         if not args.dry_run and not args.yes:
-            ans = input("Proceed with this exact plan? Type 'YES' to continue: ").strip()
+            ans = input("\nProceed with this exact plan? Type 'YES' to continue: ").strip()
             if ans != "YES":
                 print("Aborted by user.")
+                if args.guided:
+                    return guided_post_menu("cancelled", plan=plan, args=args)
                 return 1
         state = {
             "completed": [],
@@ -1002,28 +1152,50 @@ def main() -> int:
         }
         save_state(state_file, state)
 
-    for stage in STAGES:
-        if args.resume and stage in state["completed"]:
-            if verify_postcondition(stage, args, state):
-                print(f"[resume] skipping completed stage '{stage}' (postcondition verified)")
+    STAGE_LABELS = {
+        "discover": "Verifying offline packages and target disk",
+        "storage": "Partitioning and formatting storage",
+        "pacstrap": "Installing Linux kernel, firmware, and base system",
+        "alonix_pkg": "Installing Alonix desktop and signed release config",
+        "boot": "Installing bootloader and UEFI firmware entry",
+        "first_login": "Configuring user account and desktop defaults",
+    }
+
+    while True:
+        try:
+            if args.guided:
+                screen_header("Installing Alonix Linux", f"Detailed log: {LOG_PATH}")
+            for idx, stage in enumerate(STAGES, 1):
+                if args.resume and stage in state["completed"]:
+                    if verify_postcondition(stage, args, state):
+                        print(f"  [{idx}/{len(STAGES)}] {STAGE_LABELS[stage]} — already complete")
+                        continue
+                    if stage == "storage":
+                        raise RuntimeError("SAFETY STOP: storage checkpoint incomplete or wrong mount under /mnt.")
+
+                print(f"  [{idx}/{len(STAGES)}] {STAGE_LABELS[stage]}...", flush=True)
+                t0 = time.monotonic()
+                execute_stage(stage, args, state)
+                elapsed = round(time.monotonic() - t0, 2)
+                if not verify_postcondition(stage, args, state):
+                    raise RuntimeError(f"Postcondition check failed after stage '{stage}'")
+                state["completed"].append(stage)
+                state["timings"][stage] = elapsed
+                save_state(state_file, state)
+                print(f"        Done ({elapsed}s)", flush=True)
+            break
+        except Exception as exc:
+            if not args.guided:
+                raise
+            action = guided_post_menu("failed", error_msg=str(exc), plan=state.get("plan"), state=state, args=args)
+            if action == 10:
+                args.resume = True
                 continue
-            print(f"[resume] postcondition failed for '{stage}'; refusing to skip")
-            if stage == "storage":
-                print("SAFETY STOP: storage checkpoint incomplete or wrong mount under /mnt.", file=sys.stderr)
-                return 3
+            return action
 
-        print(f"==> Running stage: {stage}")
-        t0 = time.monotonic()
-        execute_stage(stage, args, state)
-        elapsed = round(time.monotonic() - t0, 2)
-        if not verify_postcondition(stage, args, state):
-            raise RuntimeError(f"Postcondition check failed after stage '{stage}'")
-        state["completed"].append(stage)
-        state["timings"][stage] = elapsed
-        save_state(state_file, state)
-        print(f"==> Completed stage: {stage} ({elapsed}s)")
-
-    print("Alonix staged installation complete.")
+    print("\nAlonix staged installation complete.")
+    if args.guided:
+        return guided_post_menu("success", plan=state.get("plan"), state=state, args=args)
     return 0
 
 

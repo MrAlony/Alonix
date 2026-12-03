@@ -94,9 +94,11 @@ sudo pacman -Syy
 
 # Resolve & download all target packages + alonix-core + transitive deps into \$REPO
 TARGET_PKGS=(
-  base linux btrfs-progs efibootmgr git sudo openssh
-  qemu-guest-agent networkmanager hyprland kitty
-  rofi waybar pipewire wireplumber mesa seatd polkit
+  base linux linux-firmware wireless-regdb sof-firmware
+  btrfs-progs efibootmgr git sudo openssh
+  qemu-guest-agent networkmanager wpa_supplicant bluez bluez-utils
+  hyprland kitty rofi waybar pipewire wireplumber mesa seatd polkit gtk3
+  ttf-atkinson-hyperlegible ttf-dejavu otf-font-awesome noto-fonts noto-fonts-emoji
   alonix-core
 )
 sudo mkdir -p /var/tmp/empty_db
@@ -145,10 +147,10 @@ sudo chmod 755 "\${PROFILE}/airootfs/usr/local/bin/alonix-install"
 sudo cp /tmp/alonix-trusted.gpg "\${PROFILE}/airootfs/usr/share/alonix/keyrings/alonix.gpg"
 sudo cp /tmp/LICENSE /tmp/NOTICE "\${PROFILE}/airootfs/usr/share/licenses/alonix/"
 
-# Auto-start guided installer on TTY1 when ISO boots
+# Auto-start guided installer on TTY1 when ISO boots (explicit completion/recovery menus; no shell fall-through)
 sudo tee "\${PROFILE}/airootfs/root/.zlogin" >/dev/null <<'ZLOGIN'
 if [[ "\$(tty)" == "/dev/tty1" ]] && [[ -z "\${ALONIX_NO_AUTO:-}" ]]; then
-  /usr/bin/python3 /usr/local/bin/alonix-install --guided --offline-repo /opt/alonix/repo --keyring /usr/share/alonix/keyrings/alonix.gpg || true
+  exec /usr/bin/python3 /usr/local/bin/alonix-install --guided --offline-repo /opt/alonix/repo --keyring /usr/share/alonix/keyrings/alonix.gpg
 fi
 ZLOGIN
 EOF
