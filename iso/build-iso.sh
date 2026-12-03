@@ -125,6 +125,7 @@ sudo sed -i 's|^iso_label=.*|iso_label="ALONIX_LIVE"|' "\${PROFILE}/profiledef.s
 sudo sed -i 's|^iso_publisher=.*|iso_publisher="Alonix Linux"|' "\${PROFILE}/profiledef.sh"
 sudo sed -i 's|^iso_application=.*|iso_application="Alonix Linux Offline Installer"|' "\${PROFILE}/profiledef.sh"
 sudo sed -i 's|^iso_version=.*|iso_version="${VER}"|' "\${PROFILE}/profiledef.sh"
+sudo sed -i 's|^file_permissions=(|file_permissions=(\n  ["/usr/local/bin/alonix-install"]="0:0:755"|' "\${PROFILE}/profiledef.sh"
 
 # Embed offline repo, installer, public keyring, and licenses into airootfs
 sudo mkdir -p "\${PROFILE}/airootfs/opt/alonix/repo" \
@@ -142,7 +143,7 @@ sudo cp /tmp/LICENSE /tmp/NOTICE "\${PROFILE}/airootfs/usr/share/licenses/alonix
 # Auto-start guided installer on TTY1 when ISO boots
 sudo tee "\${PROFILE}/airootfs/root/.zlogin" >/dev/null <<'ZLOGIN'
 if [[ "\$(tty)" == "/dev/tty1" ]] && [[ -z "\${ALONIX_NO_AUTO:-}" ]]; then
-  /usr/local/bin/alonix-install --guided --offline-repo /opt/alonix/repo --keyring /usr/share/alonix/keyrings/alonix.gpg || true
+  /usr/bin/python3 /usr/local/bin/alonix-install --guided --offline-repo /opt/alonix/repo --keyring /usr/share/alonix/keyrings/alonix.gpg || true
 fi
 ZLOGIN
 
@@ -152,6 +153,7 @@ EOF
 
 ISO_REMOTE="$(ssh -i "$SSH_KEY" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "tester@${IP}" "ls /var/tmp/alonix-out/*.iso | head -n1")"
 ISO_LOCAL="${OUT_DIR}/alonix-${VER}-x86_64.iso"
+rm -f "$ISO_LOCAL" "${ISO_LOCAL}.sha256"
 scp -i "$SSH_KEY" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "tester@${IP}:${ISO_REMOTE}" "$ISO_LOCAL"
 (cd "$OUT_DIR" && sha256sum "$(basename "$ISO_LOCAL")" > "$(basename "$ISO_LOCAL").sha256")
 ls -lh "$ISO_LOCAL" "${ISO_LOCAL}.sha256"

@@ -401,7 +401,7 @@ def print_plan(plan: dict) -> None:
 def write_offline_pacman_conf(offline_repo: str, dest: Path) -> Path:
     dest.write_text(
         f"[options]\nArchitecture = auto\nSigLevel = Never\n"
-        f"[alonix-offline]\nSigLevel = Optional TrustAll\nServer = file://{offline_repo}\n",
+        f"[alonix-offline]\nSigLevel = Never\nServer = file://{offline_repo}\n",
         encoding="utf-8",
     )
     return dest
@@ -535,11 +535,19 @@ def execute_stage(stage: str, args: argparse.Namespace, state: dict) -> None:
         txt = re.sub(r"\n?\[alonix-lab\]\n(?:[^\[]*\n)*", "\n", txt)
 
         if args.offline_repo:
-            # Install alonix-core from the verified offline ISO repo first (verifies package .sig via keyring)
-            tmp_txt = txt + f"\n[alonix-offline]\nSigLevel = Required DatabaseOptional\nServer = file://{args.offline_repo}\n"
-            pconf.write_text(tmp_txt, encoding="utf-8")
-            run(["arch-chroot", "/mnt", "pacman", "-Syyu", "--noconfirm", "alonix-core"])
-            # Now configure the ONLINE release source for post-install updates (never USB/Windows paths!)
+            # Install alonix-core + deps completely offline using ONLY [alonix-offline] (no [core]/[extra] network sync)
+            off_pkg_conf = Path("/tmp/alonix-offline-pkg.conf")
+            off_pkg_conf.write_text(
+                f"[options]\nArchitecture = auto\n"
+                f"[alonix-offline]\nSigLevel = Required DatabaseOptional\nServer = file://{args.offline_repo}\n",
+                encoding="utf-8",
+            )
+            run([
+                "pacman", "--root", "/mnt", "--cachedir", "/mnt/var/cache/pacman/pkg",
+                "--gpgdir", "/mnt/etc/pacman.d/gnupg",
+                "--config", str(off_pkg_conf), "-Syyu", "--noconfirm", "alonix-core",
+            ])
+            # Configure the ONLINE release source in /mnt/etc/pacman.conf for post-install updates
             online_txt = txt + f"\n[alonix-lab]\nSigLevel = Required DatabaseRequired\nServer = {args.repo_url}\n"
             pconf.write_text(online_txt, encoding="utf-8")
         else:
