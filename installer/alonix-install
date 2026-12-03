@@ -419,7 +419,7 @@ def execute_stage(stage: str, args: argparse.Namespace, state: dict) -> None:
         if Path("/mnt").is_mount():
             raise RuntimeError("SAFETY STOP: /mnt is already mounted by an unrelated filesystem before storage!")
         if args.offline_repo:
-            # Verify offline alonix-core package signature BEFORE any destructive storage writes!
+            # Verify the FULL offline package set (authenticated manifest + alonix-core GPG sig) BEFORE any storage writes!
             off_dir = Path(args.offline_repo)
             keyring_path = Path(args.keyring)
             if not keyring_path.is_file():
@@ -427,11 +427,30 @@ def execute_stage(stage: str, args: argparse.Namespace, state: dict) -> None:
             pkgs_found = sorted(off_dir.glob("*alonix-core-*.pkg.tar.zst"))
             if not pkgs_found:
                 raise RuntimeError(f"SAFETY STOP: no alonix-core package found in {off_dir}")
+            sums_file = off_dir / "SHA256SUMS"
+            sums_sig = off_dir / "SHA256SUMS.sig"
+            if not sums_file.is_file() or not sums_sig.is_file():
+                raise RuntimeError(f"SAFETY STOP: authenticated offline manifest SHA256SUMS(.sig) missing in {off_dir}")
             tmp_gpg = Path("/tmp/alonix-verify-gnupg")
             shutil.rmtree(tmp_gpg, ignore_errors=True)
             tmp_gpg.mkdir(mode=0o700, parents=True)
             env = {**os.environ, "GNUPGHOME": str(tmp_gpg)}
             subprocess.run(["gpg", "--batch", "--import", str(keyring_path)], env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            vm = subprocess.run(["gpg", "--batch", "--verify", str(sums_sig), str(sums_file)], env=env, capture_output=True, text=True)
+            if vm.returncode != 0:
+                raise RuntimeError(f"SAFETY STOP: untrusted or tampered offline manifest SHA256SUMS: {vm.stderr.strip()}")
+            listed = set()
+            for line in sums_file.read_text(encoding="utf-8").splitlines():
+                parts = line.strip().split(None, 1)
+                if len(parts) == 2:
+                    listed.add(parts[1].lstrip("*"))
+            all_pkgs = sorted(p.name for p in off_dir.glob("*.pkg.tar.zst"))
+            missing_from_manifest = [n for n in all_pkgs if n not in listed]
+            if missing_from_manifest:
+                raise RuntimeError(f"SAFETY STOP: unauthenticated packages in offline repo: {missing_from_manifest[:5]}")
+            sc = subprocess.run(["sha256sum", "-c", "--strict", "SHA256SUMS"], cwd=str(off_dir), capture_output=True, text=True)
+            if sc.returncode != 0:
+                raise RuntimeError(f"SAFETY STOP: tampered or corrupted offline package detected: {sc.stderr.strip() or sc.stdout.strip()}")
             for pkg_f in pkgs_found:
                 sig_f = Path(f"{pkg_f}.sig")
                 if not sig_f.is_file():
@@ -810,9 +829,6 @@ def guided_wizard(args: argparse.Namespace) -> None:
 
     args.username = input(f"\nUsername [{args.username}]: ").strip() or args.username
     args.hostname = input(f"Hostname [{args.hostname}]: ").strip() or args.hostname
-    mig = input("Optional migration backup directory (leave blank to skip): ").strip()
-    if mig:
-        args.migrate_from = mig
 
 
 def main() -> int:

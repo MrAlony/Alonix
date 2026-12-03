@@ -104,6 +104,9 @@ sudo pacman -Syw --noconfirm --cachedir "\$REPO" --dbpath /var/tmp/empty_db "\${
 sudo cp -f /tmp/*alonix-core-*.pkg.tar.zst "\$REPO/"
 sudo cp -f /tmp/*alonix-core-*.pkg.tar.zst.sig "\$REPO/"
 sudo repo-add "\${REPO}/alonix-offline.db.tar.zst" "\${REPO}"/*.pkg.tar.zst >/dev/null
+(cd "\$REPO" && sudo bash -c 'sha256sum *.pkg.tar.zst alonix-offline.db.tar.zst > SHA256SUMS')
+sudo cp "\${REPO}/SHA256SUMS" /tmp/alonix-offline-SHA256SUMS
+sudo chown tester:tester /tmp/alonix-offline-SHA256SUMS
 
 # Prepare archiso releng-derived profile with zero secrets/backups
 sudo cp -r /usr/share/archiso/configs/releng "\$PROFILE"
@@ -148,7 +151,20 @@ if [[ "\$(tty)" == "/dev/tty1" ]] && [[ -z "\${ALONIX_NO_AUTO:-}" ]]; then
   /usr/bin/python3 /usr/local/bin/alonix-install --guided --offline-repo /opt/alonix/repo --keyring /usr/share/alonix/keyrings/alonix.gpg || true
 fi
 ZLOGIN
+EOF
 
+# Sign the full offline repo manifest SHA256SUMS with the trusted Alonix release key
+TMP_SIG_DIR="$(mktemp -d)"
+scp -i "$SSH_KEY" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "tester@${IP}:/tmp/alonix-offline-SHA256SUMS" "${TMP_SIG_DIR}/SHA256SUMS"
+gpg --homedir "$GPG_DIR" --batch --yes --detach-sign -o "${TMP_SIG_DIR}/SHA256SUMS.sig" "${TMP_SIG_DIR}/SHA256SUMS"
+scp -i "$SSH_KEY" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "${TMP_SIG_DIR}/SHA256SUMS.sig" "tester@${IP}:/tmp/alonix-offline-SHA256SUMS.sig"
+rm -rf "$TMP_SIG_DIR"
+
+ssh -i "$SSH_KEY" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "tester@${IP}" "bash -s" <<EOF
+set -euo pipefail
+WORK=/var/tmp/alonix-iso-work
+PROFILE=/var/tmp/alonix-iso-profile
+sudo cp /tmp/alonix-offline-SHA256SUMS.sig "\${PROFILE}/airootfs/opt/alonix/repo/SHA256SUMS.sig"
 sudo mkarchiso -v -w "\$WORK" -o /var/tmp/alonix-out "\$PROFILE"
 ls -lh /var/tmp/alonix-out/*.iso
 EOF
