@@ -122,9 +122,9 @@ virt-install \
   --name "$DOM" \
   --memory 4096 --vcpus 4 --cpu host-passthrough --machine q35 \
   --boot uefi,loader=/usr/share/edk2/x64/OVMF_CODE.4m.fd,loader.readonly=yes,loader.type=pflash,nvram="$NVRAM",cdrom,hd \
-  --cdrom "$ISO_PATH" \
+  --disk path="$ISO_PATH",device=cdrom,readonly=on \
   --disk path="$SHARED_DISK",format=qcow2,bus=virtio \
-  --osinfo archlinux --network none \
+  --import --osinfo archlinux --network none \
   --graphics spice,listen=127.0.0.1 --video virtio \
   --channel unix,target_type=virtio,name=org.qemu.guest_agent.0 --noautoconsole
 
