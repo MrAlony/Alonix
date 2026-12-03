@@ -4,3 +4,6 @@ target/
 .lab_id_ed25519*
 tests/lab/logs/
 tests/lab/screenshots/
+
+__pycache__/
+*.pyc
