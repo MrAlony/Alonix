@@ -35,6 +35,14 @@ keywords = "alonix status zones overrides"
 argv = ["kitty", "--hold", "/usr/bin/alonix", "why", "kitty"]
 requires = ["/usr/bin/alonix"]
 
+[actions.alonix_diagnostics]
+group = ["Alonix", "System"]
+label = "Alonix Build & Hardware Report"
+icon = "utilities-system-monitor"
+keywords = "alonix build version channel hardware support report"
+argv = ["kitty", "--hold", "/usr/bin/alonix", "support-report"]
+requires = ["/usr/bin/alonix"]
+
 [actions.system]
 group = ["System"]
 label = "Alonix System Menu"

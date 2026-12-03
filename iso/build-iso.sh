@@ -117,6 +117,8 @@ arch-install-scripts
 python
 git
 ntfs-3g
+rsync
+sqlite
 qemu-guest-agent
 PKGS
 

@@ -17,7 +17,7 @@ from pathlib import Path
 
 STAGES = ["discover", "storage", "pacstrap", "alonix_pkg", "boot", "first_login"]
 DEFAULT_KEYRING = "/usr/share/alonix/keyrings/alonix.gpg"
-DEFAULT_ONLINE_REPO = "http://192.168.122.1:18080/stable/current"
+DEFAULT_ONLINE_REPO = ""  # Pending physical release hosting unless configured via --repo-url
 ALIGN_BYTES = 1024 * 1024  # 1 MiB GPT alignment
 SAFETY_MARGIN_BYTES = 16 * 1024 * 1024  # 16 MiB slack between Btrfs member end and GPT boundary
 
@@ -418,6 +418,28 @@ def execute_stage(stage: str, args: argparse.Namespace, state: dict) -> None:
             raise RuntimeError("No validated plan available")
         if Path("/mnt").is_mount():
             raise RuntimeError("SAFETY STOP: /mnt is already mounted by an unrelated filesystem before storage!")
+        if args.offline_repo:
+            # Verify offline alonix-core package signature BEFORE any destructive storage writes!
+            off_dir = Path(args.offline_repo)
+            keyring_path = Path(args.keyring)
+            if not keyring_path.is_file():
+                raise RuntimeError(f"SAFETY STOP: Release keyring {keyring_path} missing")
+            pkgs_found = sorted(off_dir.glob("*alonix-core-*.pkg.tar.zst"))
+            if not pkgs_found:
+                raise RuntimeError(f"SAFETY STOP: no alonix-core package found in {off_dir}")
+            tmp_gpg = Path("/tmp/alonix-verify-gnupg")
+            shutil.rmtree(tmp_gpg, ignore_errors=True)
+            tmp_gpg.mkdir(mode=0o700, parents=True)
+            env = {**os.environ, "GNUPGHOME": str(tmp_gpg)}
+            subprocess.run(["gpg", "--batch", "--import", str(keyring_path)], env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            for pkg_f in pkgs_found:
+                sig_f = Path(f"{pkg_f}.sig")
+                if not sig_f.is_file():
+                    raise RuntimeError(f"SAFETY STOP: missing signature {sig_f.name} in offline repo")
+                v = subprocess.run(["gpg", "--batch", "--verify", str(sig_f), str(pkg_f)], env=env, capture_output=True, text=True)
+                if v.returncode != 0:
+                    raise RuntimeError(f"SAFETY STOP: tampered or untrusted package {pkg_f.name}: {v.stderr.strip()}")
+            shutil.rmtree(tmp_gpg, ignore_errors=True)
     elif stage == "storage":
         if plan["mode"] == "whole-disk-erase":
             run(["wipefs", "-af", args.disk])
@@ -547,10 +569,25 @@ def execute_stage(stage: str, args: argparse.Namespace, state: dict) -> None:
                 "--gpgdir", "/mnt/etc/pacman.d/gnupg",
                 "--config", str(off_pkg_conf), "-Syyu", "--noconfirm", "alonix-core",
             ])
-            # Configure the ONLINE release source in /mnt/etc/pacman.conf for post-install updates
-            online_txt = txt + f"\n[alonix-lab]\nSigLevel = Required DatabaseRequired\nServer = {args.repo_url}\n"
-            pconf.write_text(online_txt, encoding="utf-8")
+            # Configure the ONLINE release source (or pending-setup state if --repo-url not set)
+            if args.repo_url:
+                online_txt = txt + f"\n[alonix-lab]\nSigLevel = Required DatabaseRequired\nServer = {args.repo_url}\n"
+                pconf.write_text(online_txt, encoding="utf-8")
+            else:
+                pconf.write_text(txt, encoding="utf-8")
+                Path("/mnt/etc/alonix").mkdir(parents=True, exist_ok=True)
+                Path("/mnt/etc/alonix/repo-pending").write_text("pending=1\n", encoding="utf-8")
+                Path("/mnt/etc/pacman.d").mkdir(parents=True, exist_ok=True)
+                Path("/mnt/etc/pacman.d/alonix.conf.example").write_text(
+                    "# Configure your Alonix release endpoint here and Include in /etc/pacman.conf:\n"
+                    "# [alonix]\n"
+                    "# SigLevel = Required DatabaseRequired\n"
+                    "# Server = https://releases.example.invalid/stable/current\n",
+                    encoding="utf-8",
+                )
         else:
+            if not args.repo_url:
+                raise RuntimeError("--repo-url is required when --offline-repo is not used")
             txt += f"\n[alonix-lab]\nSigLevel = Required DatabaseRequired\nServer = {args.repo_url}\n"
             pconf.write_text(txt, encoding="utf-8")
             run(["arch-chroot", "/mnt", "pacman", "-Syyu", "--noconfirm", "alonix-core"])
@@ -621,6 +658,76 @@ def execute_stage(stage: str, args: argparse.Namespace, state: dict) -> None:
             encoding="utf-8",
         )
         run(["arch-chroot", "/mnt", "chown", f"{args.username}:{args.username}", f"/home/{args.username}/.bash_profile"])
+        if args.migrate_from:
+            migrate_from_backup(Path(args.migrate_from), args.username)
+
+
+def migrate_from_backup(backup_dir: Path, username: str) -> None:
+    """Restore user environment from either alonix-migrate archive or Windows-staged Btrfs stream backup."""
+    if not backup_dir.is_dir():
+        raise RuntimeError(f"Migration backup directory {backup_dir} does not exist")
+    sums = backup_dir / "SHA256SUMS"
+    if sums.is_file():
+        print(f"Verifying backup checksums in {backup_dir}...")
+        subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=str(backup_dir), check=True)
+    target_home = Path(f"/mnt/home/{username}")
+    home_stream = backup_dir / "@home.btrfs.zst"
+    mig_archive = backup_dir / "alonix-migration-data.tar.zst"
+    if home_stream.is_file():
+        print(f"Restoring Btrfs stream backup into {target_home}...")
+        tmp_rec = Path("/mnt/.alonix_mig_rec")
+        tmp_rec.mkdir(parents=True, exist_ok=True)
+        try:
+            subprocess.run(f"zstd -dc '{home_stream}' | btrfs receive '{tmp_rec}'", shell=True, check=True)
+            rec_sub = next((p for p in tmp_rec.iterdir() if p.is_dir()), None)
+            if rec_sub:
+                # Copy user home contents (assuming single-user or matching user dir), excluding dusky legacy
+                src_user = rec_sub / username if (rec_sub / username).is_dir() else next((p for p in rec_sub.iterdir() if p.is_dir()), rec_sub)
+                subprocess.run([
+                    "rsync", "-aAX", "--exclude=dusky/", "--exclude=fix_dusky_hardware.sh",
+                    "--exclude=install-arch.sh", "--exclude=deploy_dotfiles.sh",
+                    f"{src_user}/", f"{target_home}/",
+                ], check=True)
+                subprocess.run(["btrfs", "subvolume", "delete", str(rec_sub)], check=False)
+            for bstream in sorted(backup_dir.glob("@browser_1000_*.btrfs.zst")):
+                app_name = bstream.name.replace("@browser_1000_", "").replace(".btrfs.zst", "")
+                b_dest = target_home / ".config" / ("mozilla" if app_name == "firefox" else app_name)
+                b_dest.mkdir(parents=True, exist_ok=True)
+                subprocess.run(f"zstd -dc '{bstream}' | btrfs receive '{tmp_rec}'", shell=True, check=True)
+                rec_b = next((p for p in tmp_rec.iterdir() if p.is_dir()), None)
+                if rec_b:
+                    subprocess.run(["rsync", "-aAX", f"{rec_b}/", f"{b_dest}/"], check=True)
+                    subprocess.run(["btrfs", "subvolume", "delete", str(rec_b)], check=False)
+        finally:
+            shutil.rmtree(tmp_rec, ignore_errors=True)
+        run(["arch-chroot", "/mnt", "chown", "-R", f"{username}:{username}", f"/home/{username}"])
+        run(["arch-chroot", "/mnt", "su", "-", username, "-c", "alonix init && alonix sync-system"])
+        print("Migration complete! Interactive sign-in may still be required for browser OAuth/passkeys and mail/chat.")
+    elif mig_archive.is_file() and shutil.which("alonix-migrate"):
+        run(["alonix-migrate", "restore", "--backup-dir", str(backup_dir), "--target-home", str(target_home), "--target-user", username])
+    else:
+        raise RuntimeError(f"Unrecognized backup format in {backup_dir} (expected @home.btrfs.zst or alonix-migration-data.tar.zst)")
+
+
+def prompt_choice(prompt: str, max_val: int) -> int:
+    while True:
+        raw = input(prompt).strip()
+        if raw.isdigit():
+            val = int(raw)
+            if 1 <= val <= max_val:
+                return val
+        print(f"Invalid selection '{raw}'. Please enter a number from 1 to {max_val}.")
+
+
+def active_live_disk() -> str:
+    """Return parent disk path of /run/archiso/bootmnt (to exclude installation USB from targets)."""
+    for mp in ("/run/archiso/bootmnt", "/"):
+        src = subprocess.run(["findmnt", "-n", "-o", "SOURCE", mp], capture_output=True, text=True).stdout.strip()
+        if src.startswith("/dev/"):
+            pk = subprocess.run(["lsblk", "-no", "PKNAME", src], capture_output=True, text=True).stdout.strip()
+            if pk:
+                return f"/dev/{pk}"
+    return ""
 
 
 def guided_wizard(args: argparse.Namespace) -> None:
@@ -628,24 +735,30 @@ def guided_wizard(args: argparse.Namespace) -> None:
     print("   Welcome to the Alonix Linux Installer    ")
     print("============================================\n")
     devices = inspect_lsblk()
-    disks = [d for d in devices if d.get("type") == "disk" and int(d.get("size") or 0) > 4 * 1024 ** 3]
+    live_disk = active_live_disk()
+    disks = [
+        d for d in devices
+        if d.get("type") == "disk"
+        and int(d.get("size") or 0) > 4 * 1024 ** 3
+        and os.path.realpath(d.get("path", "")) != (os.path.realpath(live_disk) if live_disk else "")
+    ]
     if not disks:
-        raise RuntimeError("No target disks found")
+        raise RuntimeError("No target disks found (installation medium excluded)")
 
-    print("Available drives:")
+    print("Available target drives:")
     for i, d in enumerate(disks, 1):
         model = d.get("model") or "Unknown Model"
         ser = d.get("serial") or "n/a"
         print(f"  [{i}] {d['path']} — {model} | {fmt_sizes(int(d['size']))} | serial={ser}")
-    d_idx = int(input("\nSelect drive number: ").strip()) - 1
+    d_idx = prompt_choice("\nSelect drive number: ", len(disks)) - 1
     disk = disks[d_idx]
     args.disk = disk["path"]
 
     print("\nInstallation mode:")
     print("  [1] Install alongside an existing system (preserves Windows/Linux)")
     print("  [2] Use an entire selected disk (ERASES ALL DATA on this drive)")
-    m_choice = input("Choose [1 or 2]: ").strip()
-    args.mode = "side-by-side" if m_choice == "1" else "whole-disk-erase"
+    m_choice = prompt_choice("Choose [1 or 2]: ", 2)
+    args.mode = "side-by-side" if m_choice == 1 else "whole-disk-erase"
 
     if args.mode == "side-by-side":
         children = disk.get("children", []) or []
@@ -658,7 +771,7 @@ def guided_wizard(args: argparse.Namespace) -> None:
             print("\nEFI partitions found:")
             for i, vp in enumerate(vfat_parts, 1):
                 print(f"  [{i}] {vp['path']} ({fmt_sizes(int(vp['size']))}, label={vp.get('label') or 'none'})")
-            e_idx = int(input("Select Linux EFI partition: ").strip()) - 1
+            e_idx = prompt_choice("Select Linux EFI partition: ", len(vfat_parts)) - 1
             args.efi_part = vfat_parts[e_idx]["path"]
 
         free_regs = [r for r in parted_free_regions(args.disk) if r[2] >= 12 * 1024 ** 3]
@@ -672,15 +785,34 @@ def guided_wizard(args: argparse.Namespace) -> None:
             print("\nNo large free space found. Shrinkable Btrfs partitions:")
             for i, bp in enumerate(btrfs_parts, 1):
                 print(f"  [{i}] {bp['path']} ({fmt_sizes(int(bp['size']))}, label={bp.get('label') or 'none'})")
-            b_idx = int(input("Select Btrfs partition to shrink: ").strip()) - 1
+            b_idx = prompt_choice("Select Btrfs partition to shrink: ", len(btrfs_parts)) - 1
             sel_bp = btrfs_parts[b_idx]
             args.shrink_btrfs_part = sel_bp["path"]
-            half_gib = int(int(sel_bp["size"]) / (2 * 1024 ** 3))
-            sh_input = input(f"Amount to shrink from {sel_bp['path']} for Alonix [default {half_gib}G]: ").strip()
-            args.shrink_by = sh_input or f"{half_gib}G"
+            # Calculate ~50/50 split across the ENTIRE Btrfs filesystem (all members of its UUID)
+            bp_uuid = sel_bp.get("uuid") or ""
+            total_fs_bytes = sum(int(ch["size"]) for ch in children if (ch.get("uuid") or "") == bp_uuid) or int(sel_bp["size"])
+            half_fs_bytes = total_fs_bytes // 2
+            max_shrink = int(sel_bp["size"]) - 16 * 1024 ** 3
+            target_shrink = min(max_shrink, max(12 * 1024 ** 3, total_fs_bytes - half_fs_bytes))
+            default_gib = int(target_shrink // (1024 ** 3))
+            print(f"\nWhole Btrfs filesystem: {fmt_sizes(total_fs_bytes)} -> Target ~50/50: {fmt_sizes(total_fs_bytes - target_shrink)} existing + {fmt_sizes(target_shrink)} Alonix")
+            while True:
+                sh_input = input(f"Amount to shrink from {sel_bp['path']} for Alonix [default {default_gib}G]: ").strip()
+                cand = sh_input or f"{default_gib}G"
+                try:
+                    c_bytes = parse_size_bytes(cand)
+                    if 8 * 1024 ** 3 <= c_bytes <= max_shrink:
+                        args.shrink_by = cand
+                        break
+                except Exception:
+                    pass
+                print(f"Invalid shrink size '{cand}'. Must be between 8G and {int(max_shrink // (1024**3))}G.")
 
     args.username = input(f"\nUsername [{args.username}]: ").strip() or args.username
     args.hostname = input(f"Hostname [{args.hostname}]: ").strip() or args.hostname
+    mig = input("Optional migration backup directory (leave blank to skip): ").strip()
+    if mig:
+        args.migrate_from = mig
 
 
 def main() -> int:
@@ -702,6 +834,7 @@ def main() -> int:
     ap.add_argument("--password-hash", default="")
     ap.add_argument("--lab-nopasswd", action="store_true")
     ap.add_argument("--hostname", default="alonix")
+    ap.add_argument("--migrate-from", default="", help="Optional backup directory to restore into target home")
     ap.add_argument("--state-file", default="/var/lib/alonix-install/state.json")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
