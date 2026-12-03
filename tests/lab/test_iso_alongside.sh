@@ -4,7 +4,7 @@ export PATH="/usr/bin:${PATH}"
 
 ROOT_DIR="$(cd -- "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 LAB_DIR="${ALONIX_LAB_DIR:-/var/lib/libvirt/images/alonix-lab}"
-ISO_PATH="${LAB_DIR}/iso/alonix-0.8.1-1-x86_64.iso"
+ISO_PATH="${LAB_DIR}/iso/alonix-0.8.2-1-x86_64.iso"
 BASE_DISK="${LAB_DIR}/alonix-lab-base.qcow2"
 BASE_NVRAM="${LAB_DIR}/alonix-lab-base-VARS.fd"
 SSH_KEY="${ROOT_DIR}/tests/lab/.lab_id_ed25519"
@@ -182,7 +182,7 @@ send_text $'AlonixTest!23\n'
 sleep 2
 send_text $'NO\n'  # Cancel! Must leave disk intact
 sleep 2
-send_text $'/usr/bin/python3 /usr/local/bin/alonix-install --guided --offline-repo /opt/alonix/repo --keyring /usr/share/alonix/keyrings/alonix.gpg\n'
+send_text $'1\n'   # [1] Restart installer from cancellation screen
 sleep 3
 
 # Second run: accept the guided Install alongside plan (dedicated ALONIX_EFI)
@@ -207,15 +207,15 @@ sleep 2
 virsh screenshot "$DOM" "${SHOT_DIR}/iso_along_plan.ppm" || true
 send_text $'YES\n'
 
-# Bounded wait for offline alongside install to finish (typical ~65s, max 180s)
-for i in $(seq 1 36); do
+# Bounded wait for offline alongside install to reach "Alonix is installed" completion screen
+for i in $(seq 1 45); do
   sleep 5
   virsh screenshot "$DOM" "${SHOT_DIR}/iso_along_progress.ppm" >/dev/null 2>&1 || true
-  if [[ "$i" -ge 16 ]]; then
-    # Check if qemu-guest-agent or prompt returned? No guest-agent on live ISO; 85s is plenty after 65s install.
-    :
-  fi
 done
+virsh screenshot "$DOM" "${SHOT_DIR}/iso_along_complete.ppm" || true
+# Press Enter on completion screen ([1] Restart into Alonix) WITH ISO STILL ATTACHED!
+send_text $'\n'
+sleep 5
 
 guest_run() {
   local cmd="$1"
@@ -262,29 +262,7 @@ clean_shutdown() {
   virsh destroy "$DOM"
 }
 
-echo "=== 3. Eject ISO, verify preserved Dusky default boot, set BootNext to Alonix Linux firmware entry ==="
-virsh destroy "$DOM" || true
-virsh change-media "$DOM" sda --eject --config 2>/dev/null || true
-virsh start "$DOM"
-wait_guest
-guest_run '
-set -euo pipefail
-test "$(cat /etc/hostname)" = "dusky-original"
-grep -qx "DUSKY_ORIGINAL_SENTINEL" /etc/dusky-sentinel
-grep -qx "default dusky.conf" /boot/loader/loader.conf
-test ! -e /boot/loader/entries/alonix.conf
-ALONIX_EFI_PARTUUID="$(blkid -s PARTUUID -o value /dev/vda8)"
-EFIV_OUT="$(efibootmgr -v)"
-echo "$EFIV_OUT"
-BOOT_NUM="$(echo "$EFIV_OUT" | grep -i "Alonix Linux" | grep -i "$ALONIX_EFI_PARTUUID" | head -n1 | sed -E "s/^Boot([0-9A-Fa-f]{4}).*/\1/")"
-test -n "$BOOT_NUM"
-efibootmgr -n "$BOOT_NUM" >/dev/null
-echo "PRESERVED_DUSKY_DEFAULT_AND_DEDICATED_FIRMWARE_BOOTNEXT_OK"
-'
-clean_shutdown
-
-echo "=== 4. Boot installed Alonix via dedicated ALONIX_EFI, verify ESPs, kernel hook, Spotlight & Diagnostics ==="
-virsh start "$DOM"
+echo "=== 3. Verify Restart into Alonix booted installed root directly (with ISO still attached!) ==="
 wait_guest
 guest_run '
 set -euo pipefail
@@ -293,7 +271,10 @@ grep -q "PRETTY_NAME=\"Alonix Linux\"" /etc/os-release
 test "$(findmnt -n -o SOURCE /efi)" = "/dev/vda8"
 test "$(blkid -s LABEL -o value /dev/vda8)" = "ALONIX_EFI"
 test "$(blkid -s LABEL -o value /dev/vda9)" = "ALONIX_ROOT"
-# Verify kernel update ESP sync writes to dedicated ALONIX_EFI and original ESPs remain untouched
+pacman -Q linux-firmware wireless-regdb bluez bluez-utils ttf-atkinson-hyperlegible ttf-dejavu otf-font-awesome >/dev/null
+fc-match "Atkinson Hyperlegible" | grep -qi "Atkinson"
+grep -q "https://mralony.github.io/Alonix/repo/stable/current" /etc/pacman.conf
+test ! -e /etc/alonix/repo-pending
 alonix-esp-sync
 test -f /efi/EFI/alonix/vmlinuz-linux
 test -f /efi/EFI/alonix/initramfs-linux.img
@@ -314,6 +295,7 @@ send_text $'alonixadmin\n'
 sleep 2
 send_text $'AlonixTest!23\n'
 sleep 8
+virsh screenshot "$DOM" "${SHOT_DIR}/iso_along_first_login_welcome.ppm"
 
 virsh send-key "$DOM" KEY_LEFTMETA KEY_SPACE
 sleep 3
@@ -326,9 +308,11 @@ guest_run '
 set -euo pipefail
 pgrep -u alonixadmin waybar >/dev/null
 pgrep -u alonixadmin kitty >/dev/null
-echo "NEW_USER_DESKTOP_AND_DIAGNOSTICS_OK"
+pgrep -u alonixadmin -f alonix-welcome >/dev/null
+echo "NEW_USER_DESKTOP_WELCOME_AND_DIAGNOSTICS_OK"
 '
 clean_shutdown
+virsh change-media "$DOM" sda --eject --config 2>/dev/null || true
 
 echo "=== 5. Cold-boot original synthetic Dusky afterward (preserved default) ==="
 virsh start "$DOM"

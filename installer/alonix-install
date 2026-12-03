@@ -1059,6 +1059,12 @@ def guided_post_menu(kind: str, *, error_msg: str = "", plan: dict | None = None
             continue
         if c == 4:
             os.execv("/bin/bash", ["/bin/bash", "-l"])
+        # Cleanly flush logs and unmount /mnt before reboot/poweroff so systemd never hangs 90s on /mnt
+        if LOG_PATH.is_file() and Path("/mnt/var/log").is_dir():
+            shutil.copy2(LOG_PATH, "/mnt/var/log/alonix-install.log")
+        subprocess.run(["pkill", "-9", "-f", "/mnt"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["umount", "-R", "/mnt"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["sync"], check=False)
         if c == 2:
             subprocess.run(["systemctl", "poweroff"], check=False)
             return 0
