@@ -255,6 +255,9 @@ def build_plan(args: argparse.Namespace) -> dict:
             "target_partuuid": "",
             "efi_part": "",
             "efi_partuuid": "",
+            "dedicated_efi": False,
+            "efi_region": None,
+            "root_region": None,
             "create_from_free": False,
             "shrink": {},
         }
@@ -275,11 +278,15 @@ def build_plan(args: argparse.Namespace) -> dict:
             "btrfs_multi": multi,
         })
 
-    efi_p = find_part_on_disk(disk, args.efi_part) if args.efi_part else None
-    if not efi_p:
-        raise RuntimeError(f"Side-by-side mode requires --efi-part <dev|PARTUUID> on {args.disk}")
-    if (efi_p.get("fstype") or "").lower() != "vfat":
-        raise RuntimeError(f"EFI partition {efi_p['path']} is not vfat (found {efi_p.get('fstype')})")
+    dedicated_efi = bool(getattr(args, "dedicated_efi", False))
+    efi_size_bytes = ((parse_size_bytes(getattr(args, "efi_size", "1G") or "1G")) // ALIGN_BYTES) * ALIGN_BYTES
+    efi_p = None
+    if not dedicated_efi:
+        efi_p = find_part_on_disk(disk, args.efi_part) if args.efi_part else None
+        if not efi_p:
+            raise RuntimeError(f"Side-by-side mode requires --efi-part <dev|PARTUUID> or --dedicated-efi on {args.disk}")
+        if (efi_p.get("fstype") or "").lower() != "vfat":
+            raise RuntimeError(f"EFI partition {efi_p['path']} is not vfat (found {efi_p.get('fstype')})")
 
     shrink_plan = {}
     target_part = None
@@ -354,6 +361,20 @@ def build_plan(args: argparse.Namespace) -> dict:
     else:
         raise RuntimeError("Side-by-side mode requires --shrink-btrfs-part, --target-part, or --create-part-size")
 
+    if dedicated_efi and not create_from_free:
+        raise RuntimeError("Dedicated Alonix EFI mode requires newly freed or unallocated GPT space (--shrink-btrfs-part or --create-part-size)")
+
+    efi_region = None
+    root_region = None
+    if dedicated_efi and free_region:
+        fs_s, fs_e, fs_sz = free_region
+        if fs_sz < efi_size_bytes + 8 * 1024 ** 3:
+            raise RuntimeError(
+                f"Freed space {fmt_sizes(fs_sz)} is too small for {fmt_sizes(efi_size_bytes)} ALONIX_EFI + >= 8 GiB ALONIX_ROOT"
+            )
+        efi_region = (fs_s, fs_s + efi_size_bytes - 1, efi_size_bytes)
+        root_region = (fs_s + efi_size_bytes, fs_e, fs_sz - efi_size_bytes)
+
     if target_part:
         preserved = [p for p in preserved if p["path"] != target_part["path"]]
 
@@ -363,9 +384,12 @@ def build_plan(args: argparse.Namespace) -> dict:
         "disk_id": did,
         "disk_size": int(disk["size"]),
         "preserved": preserved,
-        "efi_part": efi_p["path"],
-        "efi_partuuid": efi_p.get("partuuid") or "",
-        "efi_fs_uuid": efi_p.get("uuid") or "",
+        "dedicated_efi": dedicated_efi,
+        "efi_part": efi_p["path"] if efi_p else "",
+        "efi_partuuid": (efi_p.get("partuuid") or "") if efi_p else "",
+        "efi_fs_uuid": (efi_p.get("uuid") or "") if efi_p else "",
+        "efi_region": efi_region,
+        "root_region": root_region,
         "target_part": target_part["path"] if target_part else "",
         "target_partuuid": (target_part.get("partuuid") or "") if target_part else "",
         "create_from_free": create_from_free,
@@ -390,12 +414,18 @@ def print_plan(plan: dict) -> None:
             sh = plan["shrink"]
             print(f"Shrunk Btrfs partition (data preserved): {sh['part_path']} (devid={sh['devid']}, PARTUUID={sh['partuuid']})")
             print(f"  Before: {fmt_sizes(sh['old_part_bytes'])} -> After: {fmt_sizes(sh['new_part_bytes'])} (Btrfs target={sh['btrfs_target_bytes']} B)")
-        print(f"Shared/Target EFI: {plan['efi_part']} (PARTUUID={plan['efi_partuuid']})")
-        if plan["create_from_free"]:
-            s, e, sz = plan["free_region"]
-            print(f"Proposed new Alonix partition: {fmt_sizes(sz)} in GPT space [{s}B..{e}B]")
+        if plan.get("dedicated_efi") and plan.get("efi_region") and plan.get("root_region"):
+            es, ee, esz = plan["efi_region"]
+            rs, re_, rsz = plan["root_region"]
+            print(f"Proposed new Alonix EFI partition:  {fmt_sizes(esz)} FAT32 ESP (label=ALONIX_EFI) in GPT space [{es}B..{ee}B]")
+            print(f"Proposed new Alonix root partition: {fmt_sizes(rsz)} Btrfs (label=ALONIX_ROOT) in GPT space [{rs}B..{re_}B]")
         else:
-            print(f"Proposed target Alonix partition: {plan['target_part']} (PARTUUID={plan['target_partuuid']})")
+            print(f"Shared/Target EFI: {plan['efi_part']} (PARTUUID={plan['efi_partuuid']})")
+            if plan["create_from_free"]:
+                s, e, sz = plan["free_region"]
+                print(f"Proposed new Alonix partition: {fmt_sizes(sz)} in GPT space [{s}B..{e}B]")
+            else:
+                print(f"Proposed target Alonix partition: {plan['target_part']} (PARTUUID={plan['target_partuuid']})")
 
 
 def write_offline_pacman_conf(offline_repo: str, dest: Path) -> Path:
@@ -474,7 +504,7 @@ def execute_stage(stage: str, args: argparse.Namespace, state: dict) -> None:
             plan["target_part"] = p2
         else:
             p1 = plan["efi_part"]
-            if plan.get("shrink"):
+            if plan.get("shrink") and not plan.get("shrink_done"):
                 sh = plan["shrink"]
                 tmp_mnt = Path("/tmp/alonix_shrink_mnt")
                 tmp_mnt.mkdir(parents=True, exist_ok=True)
@@ -501,22 +531,66 @@ def execute_stage(stage: str, args: argparse.Namespace, state: dict) -> None:
                 if actual_btrfs_bytes > nsz:
                     raise RuntimeError(f"SAFETY STOP: Btrfs member ({actual_btrfs_bytes}B) > new partition ({nsz}B)!")
                 print(f"Verified Btrfs shrink fit: btrfs={actual_btrfs_bytes}B <= part={nsz}B (PARTUUID={new_partuuid})")
+                plan["shrink_done"] = True
 
-            if plan.get("create_from_free"):
-                before = {ch["path"] for ch in (find_disk(inspect_lsblk(), args.disk).get("children") or [])}
-                s, e, _ = plan["free_region"]
-                run(["parted", "-s", args.disk, "unit", "B", "mkpart", "ALONIX_ROOT", "btrfs", str(s), str(e)])
-                run(["udevadm", "settle"])
-                after = {ch["path"] for ch in (find_disk(inspect_lsblk(), args.disk).get("children") or [])}
-                new_parts = sorted(after - before)
-                if len(new_parts) != 1:
-                    raise RuntimeError(f"Expected 1 new partition, found {new_parts}")
-                p2 = new_parts[0]
-                plan["target_part"] = p2
-                plan["create_from_free"] = False
+            if plan.get("dedicated_efi"):
+                if plan.get("create_from_free"):
+                    es, ee, _ = plan["efi_region"]
+                    rs, re_, _ = plan["root_region"]
+                    before = {ch["path"] for ch in (find_disk(inspect_lsblk(), args.disk).get("children") or [])}
+                    run(["parted", "-s", args.disk, "unit", "B", "mkpart", "ALONIX_EFI", "fat32", str(es), str(ee)])
+                    run(["udevadm", "settle"])
+                    after = {ch["path"] for ch in (find_disk(inspect_lsblk(), args.disk).get("children") or [])}
+                    new_efi = sorted(after - before)
+                    if len(new_efi) != 1:
+                        raise RuntimeError(f"Expected 1 new EFI partition, found {new_efi}")
+                    p1 = new_efi[0]
+                    m_ep = re.search(r"(\d+)$", p1)
+                    if not m_ep:
+                        raise RuntimeError(f"Cannot determine partition number for {p1}")
+                    run(["parted", "-s", args.disk, "set", m_ep.group(1), "esp", "on"])
+                    run(["udevadm", "settle"])
+                    plan["efi_part"] = p1
+                    plan["efi_partuuid"] = capture(["blkid", "-s", "PARTUUID", "-o", "value", p1]).strip()
+
+                    before2 = {ch["path"] for ch in (find_disk(inspect_lsblk(), args.disk).get("children") or [])}
+                    run(["parted", "-s", args.disk, "unit", "B", "mkpart", "ALONIX_ROOT", "btrfs", str(rs), str(re_)])
+                    run(["udevadm", "settle"])
+                    after2 = {ch["path"] for ch in (find_disk(inspect_lsblk(), args.disk).get("children") or [])}
+                    new_root = sorted(after2 - before2)
+                    if len(new_root) != 1:
+                        raise RuntimeError(f"Expected 1 new root partition, found {new_root}")
+                    p2 = new_root[0]
+                    plan["target_part"] = p2
+                    plan["target_partuuid"] = capture(["blkid", "-s", "PARTUUID", "-o", "value", p2]).strip()
+                    plan["create_from_free"] = False
+                else:
+                    # Resume path: identify both new partitions reliably by verified PARTUUID
+                    cur_disk = find_disk(inspect_lsblk(), args.disk)
+                    ep = find_part_on_disk(cur_disk, plan["efi_partuuid"]) if cur_disk and plan.get("efi_partuuid") else None
+                    rp = find_part_on_disk(cur_disk, plan["target_partuuid"]) if cur_disk and plan.get("target_partuuid") else None
+                    if not ep or not rp:
+                        raise RuntimeError("SAFETY STOP: cannot re-identify dedicated ALONIX_EFI / ALONIX_ROOT on resume")
+                    p1, p2 = ep["path"], rp["path"]
+                    plan["efi_part"], plan["target_part"] = p1, p2
+                run(["mkfs.fat", "-F32", "-n", "ALONIX_EFI", p1])
+                run(["mkfs.btrfs", "-f", "-L", "ALONIX_ROOT", p2])
             else:
-                p2 = plan["target_part"]
-            run(["mkfs.btrfs", "-f", "-L", "ALONIX_ROOT", p2])
+                if plan.get("create_from_free"):
+                    before = {ch["path"] for ch in (find_disk(inspect_lsblk(), args.disk).get("children") or [])}
+                    s, e, _ = plan["free_region"]
+                    run(["parted", "-s", args.disk, "unit", "B", "mkpart", "ALONIX_ROOT", "btrfs", str(s), str(e)])
+                    run(["udevadm", "settle"])
+                    after = {ch["path"] for ch in (find_disk(inspect_lsblk(), args.disk).get("children") or [])}
+                    new_parts = sorted(after - before)
+                    if len(new_parts) != 1:
+                        raise RuntimeError(f"Expected 1 new partition, found {new_parts}")
+                    p2 = new_parts[0]
+                    plan["target_part"] = p2
+                    plan["create_from_free"] = False
+                else:
+                    p2 = plan["target_part"]
+                run(["mkfs.btrfs", "-f", "-L", "ALONIX_ROOT", p2])
 
         run(["udevadm", "settle"])
         plan["target_partuuid"] = capture(["blkid", "-s", "PARTUUID", "-o", "value", p2]).strip()
@@ -635,6 +709,12 @@ def execute_stage(stage: str, args: argparse.Namespace, state: dict) -> None:
         efi_part = plan["efi_part"]
         m_num = re.search(r"(\d+)$", efi_part)
         if m_num and shutil.which("efibootmgr"):
+            old_order = ""
+            efiv = subprocess.run(["efibootmgr"], capture_output=True, text=True)
+            for line in efiv.stdout.splitlines():
+                if line.startswith("BootOrder:"):
+                    old_order = line.split(":", 1)[1].strip()
+                    break
             subprocess.run([
                 "efibootmgr", "--create",
                 "--disk", args.disk,
@@ -642,6 +722,8 @@ def execute_stage(stage: str, args: argparse.Namespace, state: dict) -> None:
                 "--label", "Alonix Linux",
                 "--loader", r"\EFI\systemd\systemd-bootx64.efi",
             ], check=False)
+            if old_order:
+                subprocess.run(["efibootmgr", "-o", old_order], check=False)
     elif stage == "first_login":
         Path("/mnt/etc/hostname").write_text(f"{args.hostname}\n", encoding="utf-8")
         passwd_check = subprocess.run(
@@ -781,17 +863,32 @@ def guided_wizard(args: argparse.Namespace) -> None:
 
     if args.mode == "side-by-side":
         children = disk.get("children", []) or []
-        vfat_parts = [ch for ch in children if (ch.get("fstype") or "").lower() == "vfat"]
-        if not vfat_parts:
-            raise RuntimeError("No EFI (vfat) partition found on selected disk")
-        if len(vfat_parts) == 1:
-            args.efi_part = vfat_parts[0]["path"]
+        print("\nEFI partition strategy:")
+        print("  [1] Create a dedicated Alonix EFI partition (1 GiB ALONIX_EFI + ALONIX_ROOT) [default]")
+        print("  [2] Use an existing EFI System Partition")
+        while True:
+            raw_efi = input("Choose [1 or 2, default 1]: ").strip()
+            if raw_efi in ("", "1", "2"):
+                efi_choice = 1 if raw_efi in ("", "1") else 2
+                break
+            print(f"Invalid selection '{raw_efi}'. Please enter 1 or 2.")
+
+        if efi_choice == 1:
+            args.dedicated_efi = True
+            args.efi_part = ""
         else:
-            print("\nEFI partitions found:")
-            for i, vp in enumerate(vfat_parts, 1):
-                print(f"  [{i}] {vp['path']} ({fmt_sizes(int(vp['size']))}, label={vp.get('label') or 'none'})")
-            e_idx = prompt_choice("Select Linux EFI partition: ", len(vfat_parts)) - 1
-            args.efi_part = vfat_parts[e_idx]["path"]
+            args.dedicated_efi = False
+            vfat_parts = [ch for ch in children if (ch.get("fstype") or "").lower() == "vfat"]
+            if not vfat_parts:
+                raise RuntimeError("No EFI (vfat) partition found on selected disk")
+            if len(vfat_parts) == 1:
+                args.efi_part = vfat_parts[0]["path"]
+            else:
+                print("\nEFI partitions found:")
+                for i, vp in enumerate(vfat_parts, 1):
+                    print(f"  [{i}] {vp['path']} ({fmt_sizes(int(vp['size']))}, label={vp.get('label') or 'none'})")
+                e_idx = prompt_choice("Select Linux EFI partition: ", len(vfat_parts)) - 1
+                args.efi_part = vfat_parts[e_idx]["path"]
 
         free_regs = [r for r in parted_free_regions(args.disk) if r[2] >= 12 * 1024 ** 3]
         if free_regs:
@@ -842,6 +939,8 @@ def main() -> int:
     ap.add_argument("--shrink-by", default="", help="Size to reclaim from --shrink-btrfs-part (e.g. 237G)")
     ap.add_argument("--allow-format-existing", action="store_true")
     ap.add_argument("--efi-part", default="", help="Target/shared EFI System Partition (side-by-side)")
+    ap.add_argument("--dedicated-efi", action="store_true", help="Create dedicated 1 GiB ALONIX_EFI + ALONIX_ROOT")
+    ap.add_argument("--efi-size", default="1G", help="Size of dedicated ALONIX_EFI partition (default 1G)")
     ap.add_argument("--repo-url", default=DEFAULT_ONLINE_REPO, help="Online Alonix pacman repo URL for installed system")
     ap.add_argument("--offline-repo", default="", help="Local offline repo directory inside ISO")
     ap.add_argument("--keyring", default=DEFAULT_KEYRING, help="Trusted GPG keyring path")

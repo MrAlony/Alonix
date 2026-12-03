@@ -86,7 +86,7 @@ sudo mkdir -p /mnt_dusky/boot /mnt_dusky/home
 sudo mount -o subvol=@home /dev/vdb5 /mnt_dusky/home
 sudo mount /dev/vdb4 /mnt_dusky/boot
 
-sudo pacstrap -K /mnt_dusky base linux btrfs-progs openssh qemu-guest-agent networkmanager
+sudo pacstrap -K /mnt_dusky base linux btrfs-progs efibootmgr openssh qemu-guest-agent networkmanager
 genfstab -U /mnt_dusky | sudo tee /mnt_dusky/etc/fstab >/dev/null
 echo "dusky-original" | sudo tee /mnt_dusky/etc/hostname >/dev/null
 echo "DUSKY_ORIGINAL_SENTINEL" | sudo tee /mnt_dusky/etc/dusky-sentinel >/dev/null
@@ -166,7 +166,7 @@ send_text $'x\n'   # invalid mode
 sleep 0.5
 send_text $'1\n'   # mode: Install alongside
 sleep 1
-send_text $'3\n'   # EFI: vda4 (ARCH_BOOT)
+send_text $'\n'    # EFI strategy: default [1] Create dedicated 1 GiB ALONIX_EFI + ALONIX_ROOT
 sleep 1
 send_text $'2\n'   # Btrfs shrink part: vda7 (DUSKY_2)
 sleep 1
@@ -185,12 +185,12 @@ sleep 2
 send_text $'/usr/bin/python3 /usr/local/bin/alonix-install --guided --offline-repo /opt/alonix/repo --keyring /usr/share/alonix/keyrings/alonix.gpg\n'
 sleep 3
 
-# Second run: accept the guided Install alongside plan
+# Second run: accept the guided Install alongside plan (dedicated ALONIX_EFI)
 send_text $'1\n'   # drive /dev/vda
 sleep 1
 send_text $'1\n'   # mode: Install alongside
 sleep 1
-send_text $'3\n'   # EFI: vda4 (ARCH_BOOT)
+send_text $'\n'    # EFI strategy: default [1] Create dedicated 1 GiB ALONIX_EFI + ALONIX_ROOT
 sleep 1
 send_text $'2\n'   # Btrfs shrink part: vda7 (DUSKY_2)
 sleep 1
@@ -262,7 +262,7 @@ clean_shutdown() {
   virsh destroy "$DOM"
 }
 
-echo "=== 3. Eject ISO, verify preserved Dusky default boot, set one-shot boot to alonix.conf ==="
+echo "=== 3. Eject ISO, verify preserved Dusky default boot, set BootNext to Alonix Linux firmware entry ==="
 virsh destroy "$DOM" || true
 virsh change-media "$DOM" sda --eject --config 2>/dev/null || true
 virsh start "$DOM"
@@ -272,22 +272,41 @@ set -euo pipefail
 test "$(cat /etc/hostname)" = "dusky-original"
 grep -qx "DUSKY_ORIGINAL_SENTINEL" /etc/dusky-sentinel
 grep -qx "default dusky.conf" /boot/loader/loader.conf
-bootctl --esp-path=/boot set-oneshot alonix.conf
-echo "PRESERVED_DUSKY_DEFAULT_AND_ONESHOT_OK"
+test ! -e /boot/loader/entries/alonix.conf
+ALONIX_EFI_PARTUUID="$(blkid -s PARTUUID -o value /dev/vda8)"
+EFIV_OUT="$(efibootmgr -v)"
+echo "$EFIV_OUT"
+BOOT_NUM="$(echo "$EFIV_OUT" | grep -i "Alonix Linux" | grep -i "$ALONIX_EFI_PARTUUID" | head -n1 | sed -E "s/^Boot([0-9A-Fa-f]{4}).*/\1/")"
+test -n "$BOOT_NUM"
+efibootmgr -n "$BOOT_NUM" >/dev/null
+echo "PRESERVED_DUSKY_DEFAULT_AND_DEDICATED_FIRMWARE_BOOTNEXT_OK"
 '
 clean_shutdown
 
-echo "=== 4. Boot installed Alonix (new-user experience), verify /efi, Spotlight & Diagnostics ==="
+echo "=== 4. Boot installed Alonix via dedicated ALONIX_EFI, verify ESPs, kernel hook, Spotlight & Diagnostics ==="
 virsh start "$DOM"
 wait_guest
 guest_run '
 set -euo pipefail
 test "$(cat /etc/hostname)" = "alonix-along"
 grep -q "PRETTY_NAME=\"Alonix Linux\"" /etc/os-release
-test "$(findmnt -n -o TARGET /efi)" = "/efi"
-grep -qx "default dusky.conf" /efi/loader/loader.conf
+test "$(findmnt -n -o SOURCE /efi)" = "/dev/vda8"
+test "$(blkid -s LABEL -o value /dev/vda8)" = "ALONIX_EFI"
+test "$(blkid -s LABEL -o value /dev/vda9)" = "ALONIX_ROOT"
+# Verify kernel update ESP sync writes to dedicated ALONIX_EFI and original ESPs remain untouched
+alonix-esp-sync
+test -f /efi/EFI/alonix/vmlinuz-linux
+test -f /efi/EFI/alonix/initramfs-linux.img
+mkdir -p /tmp/chk_esp1 /tmp/chk_esp4
+mount -o ro /dev/vda1 /tmp/chk_esp1
+mount -o ro /dev/vda4 /tmp/chk_esp4
+test ! -e /tmp/chk_esp1/EFI/alonix
+test ! -e /tmp/chk_esp4/EFI/alonix
+test ! -e /tmp/chk_esp4/loader/entries/alonix.conf
+test -f /tmp/chk_esp4/loader/entries/dusky.conf
+umount /tmp/chk_esp1 /tmp/chk_esp4
 echo "AFTER_INSTALL_PARTITIONS:"
-lsblk -b -o NAME,SIZE,FSTYPE,PARTUUID /dev/vda
+lsblk -b -o NAME,SIZE,FSTYPE,LABEL,PARTUUID /dev/vda
 '
 sleep 3
 

@@ -4,7 +4,7 @@ export PATH="/usr/bin:${PATH}"
 
 ROOT_DIR="$(cd -- "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 LAB_DIR="${ALONIX_LAB_DIR:-/var/lib/libvirt/images/alonix-lab}"
-ISO_PATH="${LAB_DIR}/iso/alonix-0.8.0-1-x86_64.iso"
+ISO_PATH="${LAB_DIR}/iso/alonix-0.8.1-1-x86_64.iso"
 SHOT_DIR="${ROOT_DIR}/tests/lab/screenshots"
 mkdir -p "$SHOT_DIR"
 
