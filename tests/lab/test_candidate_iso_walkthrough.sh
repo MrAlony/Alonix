@@ -230,6 +230,7 @@ sleep 2
 # Verify old_alonix.txt is untouched after cancellation AND test pre-write safety stops
 agent_exec "$DOM_LIVE" '
 set -euo pipefail
+export HOME=/root
 mkdir -p /tmp/chk_cancel
 mount -o ro,subvol=@home /dev/vda6 /tmp/chk_cancel
 test "$(cat /tmp/chk_cancel/olduser/old_alonix.txt)" = "OLD_ALONIX_HOME"
@@ -246,7 +247,7 @@ PY
 if printf "AlonixTest!23\n" | /usr/bin/alonix install-backend execute --plan /tmp/bad-partuuid-plan.json --username alonix --hostname alonix-pc --password-stdin --offline-repo /opt/alonix/repo --keyring /usr/share/alonix/keyrings/alonix.gpg >/tmp/neg_uuid.log 2>&1; then
   echo "FAIL: accepted changed target_partuuid!" >&2; exit 1
 fi
-grep -q "PARTUUID changed" /tmp/neg_uuid.log
+grep -q "PARTUUID changed" /tmp/neg_uuid.log || { echo "NEG_UUID_LOG:" >&2; cat /tmp/neg_uuid.log >&2; exit 1; }
 echo "PREWRITE_PARTUUID_MISMATCH_STOPPED_OK"
 
 # Negative test 2: missing/damaged offline signature or package MUST abort before formatting
@@ -255,7 +256,7 @@ cp -a /opt/alonix/repo/SHA256SUMS /tmp/bad_repo/
 if printf "AlonixTest!23\n" | /usr/bin/alonix install-backend execute --plan /tmp/alonix-install-plan.json --username alonix --hostname alonix-pc --password-stdin --offline-repo /tmp/bad_repo --keyring /usr/share/alonix/keyrings/alonix.gpg >/tmp/neg_repo.log 2>&1; then
   echo "FAIL: accepted missing SHA256SUMS.sig!" >&2; exit 1
 fi
-grep -q "missing SHA256SUMS or SHA256SUMS.sig" /tmp/neg_repo.log
+grep -q "missing SHA256SUMS or SHA256SUMS.sig" /tmp/neg_repo.log || { echo "NEG_REPO_LOG:" >&2; cat /tmp/neg_repo.log >&2; exit 1; }
 rm -rf /tmp/bad_repo /tmp/bad-partuuid-plan.json
 
 # Confirm old_alonix.txt is still untouched
