@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import threading
 
 import gi
@@ -126,6 +127,8 @@ class UpdaterWindow(Gtk.Window):
         else:
             self.summary_lbl.set_text("Update check reported an issue. See details below.")
             self.apply_btn.set_sensitive(True)
+        if self.apply_btn.get_sensitive():
+            self.apply_btn.grab_focus()
         return False
 
     def _prompt_password(self):
@@ -178,11 +181,23 @@ class UpdaterWindow(Gtk.Window):
     def _worker_apply(self, pw):
         rc = 1
         out_lines = []
+        askpass_dir = None
+        env = os.environ.copy()
         try:
             if pw is not None:
+                askpass_dir = tempfile.mkdtemp(prefix="alonix-askpass-")
+                os.chmod(askpass_dir, 0o700)
+                askpass_sh = Path(askpass_dir) / "askpass.sh"
+                pw_file = Path(askpass_dir) / "pw"
+                pw_file.write_text(pw + "\n", encoding="utf-8")
+                os.chmod(pw_file, 0o600)
+                askpass_sh.write_text(f"#!/bin/sh\ncat '{pw_file}'\n", encoding="utf-8")
+                os.chmod(askpass_sh, 0o700)
+                env["SUDO_ASKPASS"] = str(askpass_sh)
+
                 auth = subprocess.run(
-                    ["sudo", "-S", "-k", "-v"],
-                    input=pw + "\n",
+                    ["sudo", "-A", "-k", "-v"],
+                    env=env,
                     capture_output=True,
                     text=True,
                     timeout=15,
@@ -190,9 +205,13 @@ class UpdaterWindow(Gtk.Window):
                 if auth.returncode != 0:
                     GLib.idle_add(self._apply_done, 1, "Authorization failed. Check your password and try again.")
                     return
+                cmd = ["sudo", "-A", "pacman", "-Syu", "--noconfirm"]
+            else:
+                cmd = ["sudo", "-n", "pacman", "-Syu", "--noconfirm"]
 
             proc = subprocess.Popen(
-                ["sudo", "pacman", "-Syu", "--noconfirm"],
+                cmd,
+                env=env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -215,6 +234,9 @@ class UpdaterWindow(Gtk.Window):
         except Exception as exc:
             GLib.idle_add(self._apply_done, 1, f"Update failed: {exc}")
             return
+        finally:
+            if askpass_dir:
+                shutil.rmtree(askpass_dir, ignore_errors=True)
 
         if rc == 0:
             ver = run_cmd(["pacman", "-Q", "alonix-core"], timeout=5).stdout.strip()
@@ -229,6 +251,7 @@ class UpdaterWindow(Gtk.Window):
         self.summary_lbl.set_text(msg)
         if rc == 0:
             self.welcome_btn.set_visible(True)
+            self.welcome_btn.grab_focus()
         return False
 
 

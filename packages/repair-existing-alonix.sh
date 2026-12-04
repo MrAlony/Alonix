@@ -72,11 +72,16 @@ fi
 umount "$MNT"
 echo "Verified target Alonix root ($ROOT_PART) matches ESP ($ESP_PART, UUID=$ACTUAL_ESP_UUID)."
 
-# 3. Mount root (@), @home, and verified ESP read-write
+# 3. Mount root (@), @home, verified ESP, and chroot API filesystems read-write
 mount -o noatime,compress=zstd:1,subvol=@ "$ROOT_PART" "$MNT"
-mkdir -p "${MNT}/home" "${MNT}/efi" "${MNT}/var/cache/pacman/pkg"
+mkdir -p "${MNT}/home" "${MNT}/efi" "${MNT}/var/cache/pacman/pkg" "${MNT}/proc" "${MNT}/sys" "${MNT}/dev" "${MNT}/run"
 mount -o noatime,compress=zstd:1,subvol=@home "$ROOT_PART" "${MNT}/home"
 mount "$ESP_PART" "${MNT}/efi"
+mount -t proc proc "${MNT}/proc"
+mount -t sysfs sysfs "${MNT}/sys"
+mount --rbind /dev "${MNT}/dev"
+mount --make-rslave "${MNT}/dev"
+mount -t tmpfs tmpfs "${MNT}/run"
 
 OFF_CONF="$(mktemp)"
 cat > "$OFF_CONF" <<CONF
