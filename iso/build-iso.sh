@@ -168,23 +168,24 @@ sudo chmod 755 "\${PROFILE}/airootfs/usr/bin/alonix" "\${PROFILE}/airootfs/usr/b
 sudo cp /tmp/alonix-trusted.gpg "\${PROFILE}/airootfs/usr/share/alonix/keyrings/alonix.gpg"
 sudo cp /tmp/LICENSE /tmp/NOTICE "\${PROFILE}/airootfs/usr/share/licenses/alonix/"
 
-sudo tee "\${PROFILE}/airootfs/root/.config/hypr/hyprland.conf" >/dev/null <<'HYPR'
-monitor = ,preferred,auto,1
-misc {
-  disable_hyprland_logo = true
-  disable_splash_rendering = true
-}
-exec-once = /usr/bin/alonix-installer-ui --offline-repo /opt/alonix/repo --keyring /usr/share/alonix/keyrings/alonix.gpg
+sudo tee "\${PROFILE}/airootfs/root/.config/hypr/hyprland.lua" >/dev/null <<'HYPR'
+hl.config({
+    misc = {
+        disable_hyprland_logo = true,
+        disable_splash_rendering = true,
+    },
+})
+hl.on("hyprland.start", function()
+    hl.exec_cmd("/usr/bin/alonix-installer-ui --offline-repo /opt/alonix/repo --keyring /usr/share/alonix/keyrings/alonix.gpg")
+end)
 HYPR
 
 # Auto-start graphical Hyprland installer on TTY1 (with clean text recovery fallback if graphics fail)
 sudo tee "\${PROFILE}/airootfs/root/.zlogin" >/dev/null <<'ZLOGIN'
 if [[ "\$(tty)" == "/dev/tty1" ]] && [[ -z "\${ALONIX_NO_AUTO:-}" ]]; then
   export WLR_NO_HARDWARE_CURSORS=1
-  if command -v start-hyprland >/dev/null 2>&1; then
-    dbus-run-session start-hyprland || exec /usr/bin/python3 /usr/local/bin/alonix-install --guided --offline-repo /opt/alonix/repo --keyring /usr/share/alonix/keyrings/alonix.gpg
-  elif command -v Hyprland >/dev/null 2>&1; then
-    dbus-run-session Hyprland || exec /usr/bin/python3 /usr/local/bin/alonix-install --guided --offline-repo /opt/alonix/repo --keyring /usr/share/alonix/keyrings/alonix.gpg
+  if command -v Hyprland >/dev/null 2>&1; then
+    dbus-run-session Hyprland --i-am-really-stupid || exec /usr/bin/python3 /usr/local/bin/alonix-install --guided --offline-repo /opt/alonix/repo --keyring /usr/share/alonix/keyrings/alonix.gpg
   else
     exec /usr/bin/python3 /usr/local/bin/alonix-install --guided --offline-repo /opt/alonix/repo --keyring /usr/share/alonix/keyrings/alonix.gpg
   fi

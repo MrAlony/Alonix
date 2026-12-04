@@ -63,6 +63,10 @@ button {
 button:hover {
   background-color: #45475a;
 }
+button:focus {
+  outline: 2px solid #89b4fa;
+  outline-offset: 2px;
+}
 button.suggested-action {
   background-color: #89b4fa;
   color: #11111b;
@@ -524,6 +528,8 @@ class InstallerWindow(Gtk.Window):
             self.rb_erase.set_active(True)
             self.env_status.set_text(f"UEFI Ready • {len(disks)} target drive(s) detected.")
         self.start_btn.set_sensitive(bool(disks))
+        if disks:
+            self.start_btn.grab_focus()
 
     def _on_mode_toggled(self, btn, mode):
         if btn.get_active():
