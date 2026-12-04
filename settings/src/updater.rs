@@ -1,14 +1,23 @@
 use crate::adapters::{render_target, SUPPORTED_TARGETS};
 use crate::zones::{AlonixPaths, ProfileState};
+use serde::Serialize;
 use std::io;
 use std::process::Command;
 
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 pub struct SourceStatus {
     pub origin: &'static str,
     pub available: bool,
     pub packages: Vec<String>,
     pub detail: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UpdateCheckReport {
+    pub sources: Vec<SourceStatus>,
+    pub connectivity: String,
+    pub db_locked: bool,
+    pub repo_pending: bool,
 }
 
 pub fn check_updates() -> Vec<SourceStatus> {
@@ -161,6 +170,25 @@ fn check_arch_updates() -> SourceStatus {
     }
 }
 
+pub fn check_updates_report() -> UpdateCheckReport {
+    let sources = check_updates();
+    let conn_out = Command::new("nmcli")
+        .args(["networking", "connectivity", "check"])
+        .output();
+    let connectivity = match conn_out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_lowercase(),
+        _ => "unknown".to_string(),
+    };
+    let db_locked = std::path::Path::new("/var/lib/pacman/db.lck").exists();
+    let repo_pending = std::path::Path::new("/etc/alonix/repo-pending").exists();
+    UpdateCheckReport {
+        sources,
+        connectivity,
+        db_locked,
+        repo_pending,
+    }
+}
+
 pub fn apply_system_updates(paths: &AlonixPaths) -> io::Result<String> {
     if alonix_repo_server().is_none() {
         return Err(io::Error::new(
@@ -174,8 +202,56 @@ pub fn apply_system_updates(paths: &AlonixPaths) -> io::Result<String> {
             "Package manager is busy (/var/lib/pacman/db.lck exists). Wait for the other operation to finish or remove a stale lock.",
         ));
     }
-    let status = Command::new("sudo")
-        .args(["pacman", "-Syu", "--noconfirm"])
+
+    let user = std::env::var("USER").ok().filter(|u| !u.is_empty() && u != "root");
+    let status = if unsafe { libc::geteuid() } == 0 {
+        return apply_updates_privileged(user.as_deref(), Some(paths));
+    } else {
+        let mut cmd = Command::new("pkexec");
+        cmd.arg("/usr/bin/alonix").arg("apply-updates");
+        if let Some(ref u) = user {
+            cmd.args(["--user", u]);
+        }
+        cmd.status()?
+    };
+
+    if status.code() == Some(126) || status.code() == Some(127) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Authorization was cancelled or dismissed.",
+        ));
+    }
+    if !status.success() {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("Privileged update failed (exit {}). Inspect `/var/log/pacman.log` and retry.", status.code().unwrap_or(1)),
+        ));
+    }
+    Ok("System packages upgraded and Alonix profile synced (preserving My Alonix overrides).".to_string())
+}
+
+pub fn apply_updates_privileged(user: Option<&str>, paths: Option<&AlonixPaths>) -> io::Result<String> {
+    if unsafe { libc::geteuid() } != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "apply-updates must run as root (via pkexec or sudo).",
+        ));
+    }
+    if alonix_repo_server().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "Alonix release source is not configured (/etc/alonix/repo-pending).",
+        ));
+    }
+    if std::path::Path::new("/var/lib/pacman/db.lck").exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "Package manager is busy (/var/lib/pacman/db.lck exists).",
+        ));
+    }
+
+    let status = Command::new("pacman")
+        .args(["-Syu", "--noconfirm"])
         .status()?;
 
     if !status.success() {
@@ -185,25 +261,28 @@ pub fn apply_system_updates(paths: &AlonixPaths) -> io::Result<String> {
         ));
     }
 
-    // Invoke the newly upgraded /usr/bin/alonix binary if present so new sync/render logic runs.
-    if std::path::Path::new("/usr/bin/alonix").exists() {
-        let sync_status = Command::new("/usr/bin/alonix").arg("sync-system").status()?;
+    if let Some(u) = user.filter(|u| !u.is_empty() && *u != "root") {
+        let sync_status = Command::new("su")
+            .args(["-", u, "-c", "/usr/bin/alonix sync-system"])
+            .status()?;
         if !sync_status.success() {
             return Err(io::Error::new(
                 io::ErrorKind::Other,
-                "post-upgrade `alonix sync-system` failed",
+                format!("post-upgrade `alonix sync-system` failed for user `{u}`"),
             ));
         }
-        return Ok("System packages upgraded via pacman and newly installed Alonix synced release-owned files & re-rendered targets (preserving My Alonix overrides).".to_string());
+        return Ok(format!("System packages upgraded and Alonix synced release-owned files for `{u}` (preserving My Alonix overrides)."));
     }
 
-    // Fallback: in-process sync and render
-    let mut state = ProfileState::load(&paths.profile_state_file())?;
-    let synced = crate::git_profile::sync_system_owned_files(paths, &mut state)?;
-    for target in SUPPORTED_TARGETS {
-        render_target(paths, &mut state, target)?;
+    if let Some(p) = paths {
+        let mut state = ProfileState::load(&p.profile_state_file())?;
+        let synced = crate::git_profile::sync_system_owned_files(p, &mut state)?;
+        for target in SUPPORTED_TARGETS {
+            render_target(p, &mut state, target)?;
+        }
+        state.save(&p.profile_state_file())?;
+        return Ok(format!("System packages upgraded via pacman, {synced} release-owned files synced, and Alonix targets re-rendered."));
     }
-    state.save(&paths.profile_state_file())?;
 
-    Ok(format!("System packages upgraded via pacman, {synced} release-owned files synced, and Alonix targets re-rendered (preserving My Alonix overrides)."))
+    Ok("System packages upgraded via pacman.".to_string())
 }

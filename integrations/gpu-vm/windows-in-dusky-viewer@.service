@@ -1,0 +1,7 @@
+[Unit]
+Description=Windows in Alonix viewer (%i)
+PartOf=graphical-session.target
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/windows-in-dusky viewer %i

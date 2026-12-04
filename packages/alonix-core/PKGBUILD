@@ -89,6 +89,9 @@ INFO
   install -Dm755 "${ALONIX_SRC_DIR}/integrations/gpu-vm/dusky-gpu" "${pkgdir}/usr/bin/dusky-gpu"
   ln -s dusky-gpu "${pkgdir}/usr/bin/alonix-gpu"
   install -Dm755 "${ALONIX_SRC_DIR}/integrations/gpu-vm/windows-in-dusky-check" "${pkgdir}/usr/bin/windows-in-dusky-check"
+  install -Dm644 "${ALONIX_SRC_DIR}/integrations/gpu-vm/50_win.py" "${pkgdir}/usr/share/alonix/gpu-vm/50_win.py"
+  install -Dm644 "${ALONIX_SRC_DIR}/integrations/gpu-vm/windows-in-dusky-operation@.service" "${pkgdir}/usr/lib/systemd/user/windows-in-dusky-operation@.service"
+  install -Dm644 "${ALONIX_SRC_DIR}/integrations/gpu-vm/windows-in-dusky-viewer@.service" "${pkgdir}/usr/lib/systemd/user/windows-in-dusky-viewer@.service"
   install -Dm644 "${ALONIX_SRC_DIR}/integrations/gpu-vm/windows-in-dusky.desktop" "${pkgdir}/usr/share/applications/windows-in-dusky.desktop"
   install -Dm644 "${ALONIX_SRC_DIR}/integrations/gpu-vm/dusky-gpu-control.desktop" "${pkgdir}/usr/share/applications/dusky-gpu-control.desktop"
 
@@ -98,8 +101,10 @@ INFO
   install -Dm644 "${ALONIX_SRC_DIR}/packs/midnight-ember/pack.toml" "${pkgdir}/usr/share/alonix/packs/midnight-ember/pack.toml"
   install -Dm644 "${ALONIX_SRC_DIR}/packs/midnight-ember/settings/kitty.toml" "${pkgdir}/usr/share/alonix/packs/midnight-ember/settings/kitty.toml"
 
-  # Installer, Migration, Repo Trust & Durable ESP sync hook
+  # Installer, Migration, Repo Trust, Polkit & Durable ESP sync hook
   install -Dm755 "${ALONIX_SRC_DIR}/installer/alonix-install" "${pkgdir}/usr/bin/alonix-install"
+  install -Dm755 "${ALONIX_SRC_DIR}/installer/alonix-installer-ui" "${pkgdir}/usr/bin/alonix-installer-ui"
+  install -Dm644 "${ALONIX_SRC_DIR}/packages/alonix-core/org.alonix.update.policy" "${pkgdir}/usr/share/polkit-1/actions/org.alonix.update.policy"
   install -Dm755 "${ALONIX_SRC_DIR}/integrations/migration/alonix-migrate" "${pkgdir}/usr/bin/alonix-migrate"
   install -Dm755 "${ALONIX_SRC_DIR}/packages/alonix-core/alonix-esp-sync" "${pkgdir}/usr/bin/alonix-esp-sync"
   install -Dm644 "${ALONIX_SRC_DIR}/packages/alonix-core/95-alonix-esp-sync.hook" "${pkgdir}/usr/share/libalpm/hooks/95-alonix-esp-sync.hook"

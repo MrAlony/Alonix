@@ -1,0 +1,8 @@
+[Unit]
+Description=Windows in Alonix (%i)
+PartOf=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/windows-in-dusky perform %i
+TimeoutStartSec=150

@@ -13,7 +13,8 @@ OUT_DIR="${ALONIX_ISO_OUT_DIR:-${LAB_DIR}/iso}"
 BASE_DISK="${LAB_DIR}/alonix-lab-base.qcow2"
 BASE_NVRAM="${LAB_DIR}/alonix-lab-base-VARS.fd"
 SSH_KEY="${ROOT_DIR}/tests/lab/.lab_id_ed25519"
-STABLE_REPO="${LAB_DIR}/channels/stable/current"
+CHANNEL="${ALONIX_ISO_CHANNEL:-stable}"
+STABLE_REPO="${LAB_DIR}/channels/${CHANNEL}/current"
 KEYRING="${LAB_DIR}/alonix-trusted.gpg"
 GPG_DIR="${LAB_DIR}/gnupg"
 
@@ -100,8 +101,10 @@ TARGET_PKGS=(
   btrfs-progs efibootmgr git sudo openssh
   qemu-guest-agent networkmanager wpa_supplicant bluez bluez-utils
   hyprland kitty rofi waybar pipewire wireplumber mesa seatd polkit gtk3
-  ttf-atkinson-hyperlegible ttf-dejavu otf-font-awesome noto-fonts noto-fonts-emoji
-  alonix-core
+  hyprpolkitagent xdg-desktop-portal-hyprland mako awww matugen thunar mousepad firefox
+  papirus-icon-theme ttf-jetbrains-mono-nerd ttf-atkinson-hyperlegible ttf-dejavu otf-font-awesome noto-fonts noto-fonts-emoji
+  brightnessctl pamixer playerctl jq socat grim slurp wl-clipboard cliphist expac fzf
+  python-gobject python-rich alonix-core
 )
 sudo mkdir -p /var/tmp/empty_db
 sudo pacman -Syw --noconfirm --cachedir "\$REPO" --dbpath /var/tmp/empty_db "\${TARGET_PKGS[@]}"
@@ -122,6 +125,18 @@ gptfdisk
 efibootmgr
 arch-install-scripts
 python
+python-gobject
+gtk3
+hyprland
+kitty
+mesa
+seatd
+polkit
+networkmanager
+xorg-xwayland
+ttf-atkinson-hyperlegible
+ttf-jetbrains-mono-nerd
+ttf-dejavu
 git
 ntfs-3g
 rsync
@@ -134,25 +149,45 @@ sudo sed -i 's|^iso_label=.*|iso_label="ALONIX_LIVE"|' "\${PROFILE}/profiledef.s
 sudo sed -i 's|^iso_publisher=.*|iso_publisher="Alonix Linux"|' "\${PROFILE}/profiledef.sh"
 sudo sed -i 's|^iso_application=.*|iso_application="Alonix Linux Offline Installer"|' "\${PROFILE}/profiledef.sh"
 sudo sed -i 's|^iso_version=.*|iso_version="${VER}"|' "\${PROFILE}/profiledef.sh"
-sudo sed -i 's|^file_permissions=(|file_permissions=(\n  ["/usr/local/bin/alonix-install"]="0:0:755"|' "\${PROFILE}/profiledef.sh"
+sudo sed -i 's|^file_permissions=(|file_permissions=(\n  ["/usr/local/bin/alonix-install"]="0:0:755"\n  ["/usr/bin/alonix"]="0:0:755"\n  ["/usr/bin/alonix-installer-ui"]="0:0:755"|' "\${PROFILE}/profiledef.sh"
 
-# Embed offline repo, installer, public keyring, and licenses into airootfs
+# Embed offline repo, Rust backend + graphical installer, public keyring, and licenses into airootfs
 sudo mkdir -p "\${PROFILE}/airootfs/opt/alonix/repo" \
   "\${PROFILE}/airootfs/usr/share/alonix/keyrings" \
   "\${PROFILE}/airootfs/usr/share/licenses/alonix" \
   "\${PROFILE}/airootfs/usr/local/bin" \
+  "\${PROFILE}/airootfs/usr/bin" \
+  "\${PROFILE}/airootfs/root/.config/hypr" \
   "\${PROFILE}/airootfs/etc/systemd/system/getty@tty1.service.d"
 
 sudo cp -a "\${REPO}/." "\${PROFILE}/airootfs/opt/alonix/repo/"
 sudo cp /tmp/alonix-install "\${PROFILE}/airootfs/usr/local/bin/alonix-install"
 sudo chmod 755 "\${PROFILE}/airootfs/usr/local/bin/alonix-install"
+sudo tar --zstd -xf /tmp/*alonix-core-*.pkg.tar.zst -C "\${PROFILE}/airootfs" usr/bin/alonix usr/bin/alonix-installer-ui
+sudo chmod 755 "\${PROFILE}/airootfs/usr/bin/alonix" "\${PROFILE}/airootfs/usr/bin/alonix-installer-ui"
 sudo cp /tmp/alonix-trusted.gpg "\${PROFILE}/airootfs/usr/share/alonix/keyrings/alonix.gpg"
 sudo cp /tmp/LICENSE /tmp/NOTICE "\${PROFILE}/airootfs/usr/share/licenses/alonix/"
 
-# Auto-start guided installer on TTY1 when ISO boots (explicit completion/recovery menus; no shell fall-through)
+sudo tee "\${PROFILE}/airootfs/root/.config/hypr/hyprland.conf" >/dev/null <<'HYPR'
+monitor = ,preferred,auto,1
+misc {
+  disable_hyprland_logo = true
+  disable_splash_rendering = true
+}
+exec-once = /usr/bin/alonix-installer-ui --offline-repo /opt/alonix/repo --keyring /usr/share/alonix/keyrings/alonix.gpg
+HYPR
+
+# Auto-start graphical Hyprland installer on TTY1 (with clean text recovery fallback if graphics fail)
 sudo tee "\${PROFILE}/airootfs/root/.zlogin" >/dev/null <<'ZLOGIN'
 if [[ "\$(tty)" == "/dev/tty1" ]] && [[ -z "\${ALONIX_NO_AUTO:-}" ]]; then
-  exec /usr/bin/python3 /usr/local/bin/alonix-install --guided --offline-repo /opt/alonix/repo --keyring /usr/share/alonix/keyrings/alonix.gpg
+  export WLR_NO_HARDWARE_CURSORS=1
+  if command -v start-hyprland >/dev/null 2>&1; then
+    dbus-run-session start-hyprland || exec /usr/bin/python3 /usr/local/bin/alonix-install --guided --offline-repo /opt/alonix/repo --keyring /usr/share/alonix/keyrings/alonix.gpg
+  elif command -v Hyprland >/dev/null 2>&1; then
+    dbus-run-session Hyprland || exec /usr/bin/python3 /usr/local/bin/alonix-install --guided --offline-repo /opt/alonix/repo --keyring /usr/share/alonix/keyrings/alonix.gpg
+  else
+    exec /usr/bin/python3 /usr/local/bin/alonix-install --guided --offline-repo /opt/alonix/repo --keyring /usr/share/alonix/keyrings/alonix.gpg
+  fi
 fi
 ZLOGIN
 EOF

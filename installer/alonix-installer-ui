@@ -1,0 +1,669 @@
+#!/usr/bin/python3
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import threading
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gdk, GLib, Gtk
+
+CSS = b"""
+window, .alonix-root {
+  background-color: #11111b;
+  color: #cdd6f4;
+  font-family: "Atkinson Hyperlegible", "DejaVu Sans", sans-serif;
+  font-size: 14px;
+}
+.alonix-card {
+  background-color: #181825;
+  border: 1px solid #313244;
+  border-radius: 12px;
+  padding: 18px;
+}
+.alonix-title {
+  font-size: 24px;
+  font-weight: 700;
+  color: #cdd6f4;
+}
+.alonix-subtitle {
+  font-size: 14px;
+  color: #a6adc8;
+}
+.alonix-section {
+  font-size: 15px;
+  font-weight: 700;
+  color: #89b4fa;
+}
+.alonix-warn {
+  background-color: #2a1b24;
+  border: 1px solid #f38ba8;
+  border-radius: 8px;
+  padding: 10px 12px;
+  color: #f38ba8;
+}
+.alonix-safe {
+  background-color: #172722;
+  border: 1px solid #a6e3a1;
+  border-radius: 8px;
+  padding: 10px 12px;
+  color: #a6e3a1;
+}
+button {
+  background-color: #313244;
+  color: #cdd6f4;
+  border: 1px solid #45475a;
+  border-radius: 8px;
+  padding: 8px 16px;
+  font-weight: 600;
+}
+button:hover {
+  background-color: #45475a;
+}
+button.suggested-action {
+  background-color: #89b4fa;
+  color: #11111b;
+  border-color: #89b4fa;
+}
+button.suggested-action:hover {
+  background-color: #b4befe;
+}
+button.destructive-action {
+  background-color: #f38ba8;
+  color: #11111b;
+  border-color: #f38ba8;
+}
+entry {
+  background-color: #1e1e2e;
+  color: #cdd6f4;
+  border: 1px solid #45475a;
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+progressbar trough {
+  background-color: #313244;
+  border-radius: 6px;
+  min-height: 10px;
+}
+progressbar progress {
+  background-color: #89b4fa;
+  border-radius: 6px;
+}
+.part-bar-preserve {
+  background-color: #45475a;
+  color: #cdd6f4;
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-size: 12px;
+}
+.part-bar-erase {
+  background-color: #4c2330;
+  border: 1px solid #f38ba8;
+  color: #f38ba8;
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-size: 12px;
+}
+.part-bar-create {
+  background-color: #1c3a2f;
+  border: 1px solid #a6e3a1;
+  color: #a6e3a1;
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-size: 12px;
+}
+.part-bar-shrink {
+  background-color: #3b3022;
+  border: 1px solid #fab387;
+  color: #fab387;
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-size: 12px;
+}
+"""
+
+
+def fmt_size(num_bytes: int) -> str:
+    if num_bytes >= 1024 ** 3:
+        return f"{num_bytes / (1024 ** 3):.1f} GiB"
+    return f"{num_bytes / (1024 ** 2):.0f} MiB"
+
+
+class InstallerWindow(Gtk.Window):
+    def __init__(self, offline_repo: str, keyring: str, repo_url: str):
+        super().__init__(title="Alonix Linux Installer")
+        self.set_default_size(940, 660)
+        self.set_position(Gtk.WindowPosition.CENTER)
+
+        self.offline_repo = offline_repo
+        self.keyring = keyring
+        self.repo_url = repo_url
+        self.backend = "/usr/bin/alonix"
+        self.inspect_data = None
+        self.plan_data = None
+        self.plan_file = Path("/tmp/alonix-install-plan.json")
+        self.selected_mode = "replace-alonix"
+        self.selected_disk = ""
+        self.selected_detected = None
+
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        outer.set_border_width(24)
+        outer.get_style_context().add_class("alonix-root")
+        self.add(outer)
+
+        # Top header bar
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        outer.pack_start(hdr, False, False, 0)
+        brand = Gtk.Label(label="ALONIX LINUX")
+        brand.get_style_context().add_class("alonix-section")
+        hdr.pack_start(brand, False, False, 0)
+        self.step_badge = Gtk.Label(label="Step 1 of 6 — Welcome")
+        self.step_badge.get_style_context().add_class("alonix-subtitle")
+        hdr.pack_end(self.step_badge, False, False, 0)
+
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
+        self.stack.set_transition_duration(180)
+        outer.pack_start(self.stack, True, True, 0)
+
+        self._build_welcome_page()
+        self._build_mode_page()
+        self._build_plan_page()
+        self._build_account_page()
+        self._build_progress_page()
+        self._build_done_page()
+
+        self.show_all()
+        self.start_btn.grab_focus()
+        threading.Thread(target=self._load_inspect, daemon=True).start()
+
+    def _card(self) -> Gtk.Box:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.get_style_context().add_class("alonix-card")
+        return box
+
+    def _build_welcome_page(self):
+        page = self._card()
+        title = Gtk.Label(label="Welcome to Alonix Linux")
+        title.get_style_context().add_class("alonix-title")
+        title.set_xalign(0.0)
+        page.pack_start(title, False, False, 0)
+
+        sub = Gtk.Label(
+            label="A clean, independent Arch-based Hyprland desktop with atomic 3-zone settings, "
+                  "signed updates, and dedicated UEFI boot isolation."
+        )
+        sub.get_style_context().add_class("alonix-subtitle")
+        sub.set_line_wrap(True)
+        sub.set_xalign(0.0)
+        page.pack_start(sub, False, False, 0)
+
+        self.env_status = Gtk.Label(label="Inspecting disks and existing installations...")
+        self.env_status.set_line_wrap(True)
+        self.env_status.set_xalign(0.0)
+        page.pack_start(self.env_status, False, False, 6)
+
+        spacer = Gtk.Box()
+        page.pack_start(spacer, True, True, 0)
+
+        nav = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        page.pack_start(nav, False, False, 0)
+
+        shell_btn = Gtk.Button(label="Open Terminal")
+        shell_btn.connect("clicked", lambda *_: subprocess.Popen(["kitty"]))
+        nav.pack_start(shell_btn, False, False, 0)
+
+        self.start_btn = Gtk.Button(label="Get Started")
+        self.start_btn.get_style_context().add_class("suggested-action")
+        self.start_btn.set_sensitive(False)
+        self.start_btn.connect("clicked", lambda *_: self._goto("mode", "Step 2 of 6 — Target & Mode"))
+        nav.pack_end(self.start_btn, False, False, 0)
+
+        self.stack.add_named(page, "welcome")
+
+    def _build_mode_page(self):
+        page = self._card()
+        title = Gtk.Label(label="Choose Installation Mode & Target Drive")
+        title.get_style_context().add_class("alonix-title")
+        title.set_xalign(0.0)
+        page.pack_start(title, False, False, 0)
+
+        self.detected_banner = Gtk.Label(label="")
+        self.detected_banner.get_style_context().add_class("alonix-safe")
+        self.detected_banner.set_line_wrap(True)
+        self.detected_banner.set_xalign(0.0)
+        self.detected_banner.set_no_show_all(True)
+        page.pack_start(self.detected_banner, False, False, 0)
+
+        self.rb_replace = Gtk.RadioButton.new_with_label(
+            None, "Replace an existing Alonix installation (preserves Windows, Dusky & their EFIs)"
+        )
+        self.rb_alongside = Gtk.RadioButton.new_with_label_from_widget(
+            self.rb_replace, "Install alongside existing OS (shrink Btrfs or use free GPT space)"
+        )
+        self.rb_erase = Gtk.RadioButton.new_with_label_from_widget(
+            self.rb_replace, "Erase entire disk and install Alonix"
+        )
+        for rb, mode in [
+            (self.rb_replace, "replace-alonix"),
+            (self.rb_alongside, "alongside"),
+            (self.rb_erase, "erase-disk"),
+        ]:
+            rb.connect("toggled", self._on_mode_toggled, mode)
+            page.pack_start(rb, False, False, 2)
+
+        disk_lbl = Gtk.Label(label="Target Drive:")
+        disk_lbl.get_style_context().add_class("alonix-section")
+        disk_lbl.set_xalign(0.0)
+        page.pack_start(disk_lbl, False, False, 4)
+
+        self.disk_combo = Gtk.ComboBoxText()
+        self.disk_combo.connect("changed", self._on_disk_changed)
+        page.pack_start(self.disk_combo, False, False, 0)
+
+        self.alongside_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.alongside_box.set_no_show_all(True)
+        self.shrink_part_entry = Gtk.Entry()
+        self.shrink_part_entry.set_placeholder_text("Btrfs partition to shrink (e.g. /dev/nvme0n1p7)")
+        self.shrink_by_entry = Gtk.Entry()
+        self.shrink_by_entry.set_placeholder_text("Shrink by (e.g. 24G)")
+        self.alongside_box.pack_start(self.shrink_part_entry, True, True, 0)
+        self.alongside_box.pack_start(self.shrink_by_entry, False, False, 0)
+        page.pack_start(self.alongside_box, False, False, 4)
+
+        self.mode_err = Gtk.Label(label="")
+        self.mode_err.get_style_context().add_class("alonix-warn")
+        self.mode_err.set_line_wrap(True)
+        self.mode_err.set_no_show_all(True)
+        page.pack_start(self.mode_err, False, False, 4)
+
+        page.pack_start(Gtk.Box(), True, True, 0)
+
+        nav = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        page.pack_start(nav, False, False, 0)
+        back = Gtk.Button(label="Back")
+        back.connect("clicked", lambda *_: self._goto("welcome", "Step 1 of 6 — Welcome"))
+        nav.pack_start(back, False, False, 0)
+
+        self.plan_btn = Gtk.Button(label="Review Storage Plan")
+        self.plan_btn.get_style_context().add_class("suggested-action")
+        self.plan_btn.connect("clicked", self._on_build_plan)
+        nav.pack_end(self.plan_btn, False, False, 0)
+
+        self.stack.add_named(page, "mode")
+
+    def _build_plan_page(self):
+        page = self._card()
+        title = Gtk.Label(label="Review Before & After Storage Plan")
+        title.get_style_context().add_class("alonix-title")
+        title.set_xalign(0.0)
+        page.pack_start(title, False, False, 0)
+
+        lbl_before = Gtk.Label(label="Before (Current Disk Layout):")
+        lbl_before.get_style_context().add_class("alonix-section")
+        lbl_before.set_xalign(0.0)
+        page.pack_start(lbl_before, False, False, 0)
+
+        self.before_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        page.pack_start(self.before_bar, False, False, 0)
+
+        lbl_after = Gtk.Label(label="After (Proposed Disk Layout):")
+        lbl_after.get_style_context().add_class("alonix-section")
+        lbl_after.set_xalign(0.0)
+        page.pack_start(lbl_after, False, False, 0)
+
+        self.after_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        page.pack_start(self.after_bar, False, False, 0)
+
+        self.erase_lbl = Gtk.Label(label="")
+        self.erase_lbl.get_style_context().add_class("alonix-warn")
+        self.erase_lbl.set_line_wrap(True)
+        self.erase_lbl.set_xalign(0.0)
+        page.pack_start(self.erase_lbl, False, False, 2)
+
+        self.preserve_lbl = Gtk.Label(label="")
+        self.preserve_lbl.get_style_context().add_class("alonix-safe")
+        self.preserve_lbl.set_line_wrap(True)
+        self.preserve_lbl.set_xalign(0.0)
+        page.pack_start(self.preserve_lbl, False, False, 2)
+
+        page.pack_start(Gtk.Box(), True, True, 0)
+
+        nav = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        page.pack_start(nav, False, False, 0)
+        back = Gtk.Button(label="Back")
+        back.connect("clicked", lambda *_: self._goto("mode", "Step 2 of 6 — Target & Mode"))
+        nav.pack_start(back, False, False, 0)
+
+        self.cancel_btn = Gtk.Button(label="Cancel")
+        self.cancel_btn.connect("clicked", lambda *_: self._goto("welcome", "Step 1 of 6 — Welcome"))
+        nav.pack_start(self.cancel_btn, False, False, 0)
+
+        self.confirm_plan_btn = Gtk.Button(label="Confirm & Continue")
+        self.confirm_plan_btn.get_style_context().add_class("destructive-action")
+        self.confirm_plan_btn.connect("clicked", lambda *_: self._goto("account", "Step 4 of 6 — Your Account"))
+        nav.pack_end(self.confirm_plan_btn, False, False, 0)
+
+        self.stack.add_named(page, "plan")
+
+    def _build_account_page(self):
+        page = self._card()
+        title = Gtk.Label(label="Create Your Account")
+        title.get_style_context().add_class("alonix-title")
+        title.set_xalign(0.0)
+        page.pack_start(title, False, False, 0)
+
+        grid = Gtk.Grid(column_spacing=12, row_spacing=10)
+        page.pack_start(grid, False, False, 6)
+
+        self.user_entry = Gtk.Entry()
+        self.user_entry.set_text("alonix")
+        self.host_entry = Gtk.Entry()
+        self.host_entry.set_text("alonix-pc")
+        self.pw1_entry = Gtk.Entry()
+        self.pw1_entry.set_visibility(False)
+        self.pw2_entry = Gtk.Entry()
+        self.pw2_entry.set_visibility(False)
+
+        for row, (label, widget) in enumerate([
+            ("Username:", self.user_entry),
+            ("Hostname:", self.host_entry),
+            ("Password:", self.pw1_entry),
+            ("Confirm Password:", self.pw2_entry),
+        ]):
+            lbl = Gtk.Label(label=label)
+            lbl.set_xalign(0.0)
+            widget.set_hexpand(True)
+            grid.attach(lbl, 0, row, 1, 1)
+            grid.attach(widget, 1, row, 1, 1)
+
+        self.acct_err = Gtk.Label(label="")
+        self.acct_err.get_style_context().add_class("alonix-warn")
+        self.acct_err.set_no_show_all(True)
+        page.pack_start(self.acct_err, False, False, 4)
+
+        page.pack_start(Gtk.Box(), True, True, 0)
+
+        nav = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        page.pack_start(nav, False, False, 0)
+        back = Gtk.Button(label="Back")
+        back.connect("clicked", lambda *_: self._goto("plan", "Step 3 of 6 — Storage Plan"))
+        nav.pack_start(back, False, False, 0)
+
+        self.install_btn = Gtk.Button(label="Install Alonix Now")
+        self.install_btn.get_style_context().add_class("suggested-action")
+        self.install_btn.connect("clicked", self._on_start_install)
+        nav.pack_end(self.install_btn, False, False, 0)
+
+        self.stack.add_named(page, "account")
+
+    def _build_progress_page(self):
+        page = self._card()
+        title = Gtk.Label(label="Installing Alonix Linux")
+        title.get_style_context().add_class("alonix-title")
+        title.set_xalign(0.0)
+        page.pack_start(title, False, False, 0)
+
+        self.stage_lbl = Gtk.Label(label="Preparing installation...")
+        self.stage_lbl.get_style_context().add_class("alonix-section")
+        self.stage_lbl.set_xalign(0.0)
+        page.pack_start(self.stage_lbl, False, False, 0)
+
+        self.progress_bar = Gtk.ProgressBar()
+        page.pack_start(self.progress_bar, False, False, 4)
+
+        exp = Gtk.Expander(label="View details")
+        exp.set_expanded(False)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_vexpand(True)
+        self.log_view = Gtk.TextView()
+        self.log_view.set_editable(False)
+        self.log_view.set_monospace(True)
+        scroll.add(self.log_view)
+        exp.add(scroll)
+        page.pack_start(exp, True, True, 4)
+
+        self.install_err_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.install_err_box.set_no_show_all(True)
+        self.install_err_lbl = Gtk.Label(label="")
+        self.install_err_lbl.get_style_context().add_class("alonix-warn")
+        self.install_err_lbl.set_line_wrap(True)
+        retry_btn = Gtk.Button(label="Back to Storage Plan")
+        retry_btn.connect("clicked", lambda *_: self._goto("mode", "Step 2 of 6 — Target & Mode"))
+        self.install_err_box.pack_start(self.install_err_lbl, True, True, 0)
+        self.install_err_box.pack_end(retry_btn, False, False, 0)
+        page.pack_start(self.install_err_box, False, False, 0)
+
+        self.stack.add_named(page, "progress")
+
+    def _build_done_page(self):
+        page = self._card()
+        title = Gtk.Label(label="Alonix Linux is Installed")
+        title.get_style_context().add_class("alonix-title")
+        title.set_xalign(0.0)
+        page.pack_start(title, False, False, 0)
+
+        self.done_lbl = Gtk.Label(
+            label="Installation finished cleanly. Restart to boot directly into your new Alonix desktop."
+        )
+        self.done_lbl.get_style_context().add_class("alonix-safe")
+        self.done_lbl.set_line_wrap(True)
+        self.done_lbl.set_xalign(0.0)
+        page.pack_start(self.done_lbl, False, False, 8)
+
+        page.pack_start(Gtk.Box(), True, True, 0)
+
+        nav = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        page.pack_start(nav, False, False, 0)
+        stay = Gtk.Button(label="Return to Live Session")
+        stay.connect("clicked", lambda *_: Gtk.main_quit())
+        nav.pack_start(stay, False, False, 0)
+
+        self.restart_btn = Gtk.Button(label="Restart into Alonix")
+        self.restart_btn.get_style_context().add_class("suggested-action")
+        self.restart_btn.connect("clicked", lambda *_: subprocess.Popen(["systemctl", "reboot"]))
+        nav.pack_end(self.restart_btn, False, False, 0)
+
+        self.stack.add_named(page, "done")
+
+    def _goto(self, name: str, badge: str):
+        self.step_badge.set_text(badge)
+        self.stack.set_visible_child_name(name)
+        focus_map = {
+            "welcome": self.start_btn,
+            "mode": self.plan_btn,
+            "plan": self.confirm_plan_btn,
+            "account": self.user_entry,
+            "done": self.restart_btn,
+        }
+        if name in focus_map:
+            focus_map[name].grab_focus()
+
+    def _load_inspect(self):
+        res = subprocess.run([self.backend, "install-backend", "inspect", "--json"], capture_output=True, text=True)
+        if res.returncode != 0:
+            GLib.idle_add(self.env_status.set_text, f"Inspection failed: {res.stderr.strip()}")
+            return
+        data = json.loads(res.stdout)
+        GLib.idle_add(self._apply_inspect, data)
+
+    def _apply_inspect(self, data):
+        self.inspect_data = data
+        disks = [d for d in data.get("disks", []) if not d.get("is_live_media")]
+        detected = [a for a in data.get("detected_alonix", []) if not a.get("ambiguous")]
+        self.disk_combo.remove_all()
+        for d in disks:
+            self.disk_combo.append(d["path"], f"{d['path']} — {d['model']} ({fmt_size(d['size'])})")
+        if disks:
+            self.disk_combo.set_active(0)
+
+        if detected:
+            det = detected[0]
+            self.selected_detected = det
+            self.disk_combo.set_active_id(det["disk"])
+            self.rb_replace.set_active(True)
+            self.detected_banner.set_text(
+                f"Detected existing Alonix ({det['version']}) at {det['root_part']} ({fmt_size(det['root_size'])}) "
+                f"with dedicated EFI {det['efi_part']} ({fmt_size(det['efi_size'])}). Ready to replace cleanly."
+            )
+            self.detected_banner.show()
+            self.env_status.set_text(
+                f"UEFI Ready • {len(disks)} target drive(s) detected • Existing Alonix found on {det['root_part']}."
+            )
+        else:
+            self.rb_replace.set_sensitive(False)
+            self.rb_erase.set_active(True)
+            self.env_status.set_text(f"UEFI Ready • {len(disks)} target drive(s) detected.")
+        self.start_btn.set_sensitive(bool(disks))
+
+    def _on_mode_toggled(self, btn, mode):
+        if btn.get_active():
+            self.selected_mode = mode
+            self.alongside_box.set_visible(mode == "alongside")
+
+    def _on_disk_changed(self, combo):
+        self.selected_disk = combo.get_active_id() or ""
+
+    def _on_build_plan(self, *_):
+        self.mode_err.hide()
+        cmd = [
+            self.backend, "install-backend", "plan",
+            "--mode", self.selected_mode,
+            "--disk", self.selected_disk,
+            "--out", str(self.plan_file),
+        ]
+        if self.selected_mode == "replace-alonix" and self.selected_detected:
+            cmd += ["--root-part", self.selected_detected["root_part"], "--efi-part", self.selected_detected["efi_part"]]
+        elif self.selected_mode == "alongside":
+            sp = self.shrink_part_entry.get_text().strip()
+            sb = self.shrink_by_entry.get_text().strip()
+            if sp and sb:
+                cmd += ["--shrink-btrfs-part", sp, "--shrink-by", sb]
+
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            self.mode_err.set_text(res.stderr.strip() or "Failed to compute storage plan.")
+            self.mode_err.show()
+            return
+        self.plan_data = json.loads(res.stdout)
+        self._populate_plan_view()
+        self._goto("plan", "Step 3 of 6 — Storage Plan")
+
+    def _populate_bar(self, box: Gtk.Box, parts):
+        for ch in box.get_children():
+            box.remove(ch)
+        for p in parts:
+            lbl = Gtk.Label(label=f"{p['label'] or p['path']}\n{fmt_size(p['size'])}\n{p['role']}")
+            lbl.set_justify(Gtk.Justification.CENTER)
+            cls = {
+                "preserve": "part-bar-preserve",
+                "erase": "part-bar-erase",
+                "create": "part-bar-create",
+                "shrink": "part-bar-shrink",
+            }.get(p["action"], "part-bar-preserve")
+            lbl.get_style_context().add_class(cls)
+            box.pack_start(lbl, True, True, 0)
+        box.show_all()
+
+    def _populate_plan_view(self):
+        self._populate_bar(self.before_bar, self.plan_data.get("before_partitions", []))
+        self._populate_bar(self.after_bar, self.plan_data.get("after_partitions", []))
+        erase_lines = self.plan_data.get("erase_summary", [])
+        pres_lines = self.plan_data.get("preserve_summary", [])
+        self.erase_lbl.set_text("Will Be Erased:\n• " + "\n• ".join(erase_lines) if erase_lines else "Nothing erased.")
+        self.preserve_lbl.set_text(
+            "Will Be Preserved Untouched:\n• " + "\n• ".join(pres_lines)
+            if pres_lines else "No other OS partitions on this disk."
+        )
+
+    def _on_start_install(self, *_):
+        self.acct_err.hide()
+        user = self.user_entry.get_text().strip()
+        host = self.host_entry.get_text().strip()
+        pw1 = self.pw1_entry.get_text()
+        pw2 = self.pw2_entry.get_text()
+        if not user or not host or not pw1:
+            self.acct_err.set_text("Username, hostname, and password are required.")
+            self.acct_err.show()
+            return
+        if pw1 != pw2:
+            self.acct_err.set_text("Passwords do not match.")
+            self.acct_err.show()
+            return
+        self.install_err_box.hide()
+        self.log_view.get_buffer().set_text("")
+        self._goto("progress", "Step 5 of 6 — Installing")
+        threading.Thread(target=self._run_install, args=(user, host, pw1), daemon=True).start()
+
+    def _run_install(self, user, host, pw):
+        cmd = [
+            self.backend, "install-backend", "execute",
+            "--plan", str(self.plan_file),
+            "--username", user,
+            "--hostname", host,
+            "--password-stdin",
+            "--keyring", self.keyring,
+        ]
+        if self.offline_repo:
+            cmd += ["--offline-repo", self.offline_repo]
+        if self.repo_url:
+            cmd += ["--repo-url", self.repo_url]
+
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        proc.stdin.write(pw + "\n")
+        proc.stdin.close()
+        for raw in proc.stdout:
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+                if ev.get("type") == "stage":
+                    frac = ev["step"] / max(1, ev["total"])
+                    GLib.idle_add(self.progress_bar.set_fraction, frac)
+                    GLib.idle_add(self.stage_lbl.set_text, f"[{ev['step']}/{ev['total']}] {ev['message']}")
+                    continue
+                if ev.get("type") == "log":
+                    line = ev["line"]
+            except Exception:
+                pass
+            GLib.idle_add(self._append_log, line + "\n")
+        rc = proc.wait()
+        if rc == 0:
+            GLib.idle_add(self._goto, "done", "Step 6 of 6 — Complete")
+        else:
+            GLib.idle_add(self._show_install_error, f"Installation failed (exit {rc}). Expand View details for logs.")
+
+    def _append_log(self, text):
+        buf = self.log_view.get_buffer()
+        buf.insert(buf.get_end_iter(), text)
+        return False
+
+    def _show_install_error(self, msg):
+        self.install_err_lbl.set_text(msg)
+        self.install_err_box.show_all()
+        return False
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--offline-repo", default="/opt/alonix/repo")
+    p.add_argument("--keyring", default="/usr/share/alonix/keyrings/alonix.gpg")
+    p.add_argument("--repo-url", default="https://mralony.github.io/Alonix/repo/stable/current")
+    args = p.parse_args()
+    win = InstallerWindow(args.offline_repo, args.keyring, args.repo_url)
+    win.connect("destroy", Gtk.main_quit)
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

@@ -115,7 +115,7 @@ arch-chroot "$MNT" alonix-esp-sync
 # 5. Sync existing @home user accounts while preserving My Alonix personal overrides
 while IFS=: read -r uname _ uid _ _ uhome _; do
   if [[ "$uid" -ge 1000 ]] && [[ "$uid" -lt 65000 ]] && [[ -d "${MNT}${uhome}/.config/alonix/my-alonix" ]]; then
-    arch-chroot "$MNT" su - "$uname" -c "alonix sync-system" || true
+    arch-chroot "$MNT" su - "$uname" -c "alonix sync-system"
   fi
 done < "${MNT}/etc/passwd"
 

@@ -1,6 +1,7 @@
 mod adapters;
 mod fs_atomic;
 mod git_profile;
+mod installer;
 mod packs;
 mod updater;
 mod zones;
@@ -15,8 +16,9 @@ use git_profile::{
     commit_profile, init_profile, profile_diff, profile_history, restore_profile, sync_profile,
 };
 use packs::{apply_pack, disable_pack, export_clean_pack, list_packs};
+use std::io::Read;
 use std::path::PathBuf;
-use updater::{apply_system_updates, check_updates};
+use updater::{apply_system_updates, apply_updates_privileged, check_updates, check_updates_report};
 use zones::{AlonixPaths, ProfileState};
 
 #[derive(Parser)]
@@ -101,6 +103,18 @@ enum Commands {
     Update {
         #[arg(long)]
         apply: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Privileged update execution backend (invoked via pkexec or root)
+    ApplyUpdates {
+        #[arg(long)]
+        user: Option<String>,
+    },
+    /// Rust storage discovery, planning, and installation backend
+    InstallBackend {
+        #[command(subcommand)]
+        action: InstallBackendCommands,
     },
     /// Show Alonix version, channel, build revision, and 3-zone profile status
     Status,
@@ -108,6 +122,53 @@ enum Commands {
     SupportReport {
         #[arg(long)]
         raw: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum InstallBackendCommands {
+    /// Inspect disks and detect existing Alonix installations
+    Inspect {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Build a verified byte-level storage plan
+    Plan {
+        #[arg(long)]
+        mode: String,
+        #[arg(long)]
+        disk: String,
+        #[arg(long)]
+        root_part: Option<String>,
+        #[arg(long)]
+        efi_part: Option<String>,
+        #[arg(long)]
+        shrink_btrfs_part: Option<String>,
+        #[arg(long)]
+        shrink_by: Option<String>,
+        #[arg(long)]
+        create_part_size: Option<String>,
+        #[arg(long)]
+        efi_size: Option<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Execute a verified install plan with JSON progress events
+    Execute {
+        #[arg(long)]
+        plan: PathBuf,
+        #[arg(long)]
+        username: String,
+        #[arg(long)]
+        hostname: String,
+        #[arg(long)]
+        password_stdin: bool,
+        #[arg(long)]
+        offline_repo: Option<PathBuf>,
+        #[arg(long)]
+        keyring: PathBuf,
+        #[arg(long)]
+        repo_url: Option<String>,
     },
 }
 
@@ -271,9 +332,16 @@ fn run() -> std::io::Result<()> {
             println!("Exported clean pack '{pack_id}' to {}", out.display());
             println!("{diff}");
         }
-        Commands::Update { apply } => {
+        Commands::Update { apply, json } => {
             if apply {
                 println!("{}", apply_system_updates(&paths)?);
+            } else if json {
+                let report = check_updates_report();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?
+                );
             } else {
                 for src in check_updates() {
                     println!(
@@ -286,6 +354,90 @@ fn run() -> std::io::Result<()> {
                 }
             }
         }
+        Commands::ApplyUpdates { user } => {
+            println!("{}", apply_updates_privileged(user.as_deref(), Some(&paths))?);
+        }
+        Commands::InstallBackend { action } => match action {
+            InstallBackendCommands::Inspect { json } => {
+                let report = installer::inspect_system()?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report)
+                            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?
+                    );
+                } else {
+                    println!("UEFI={} live_disk={}", report.uefi, report.live_disk);
+                    for d in &report.disks {
+                        println!("Disk {} ({}, {})", d.path, d.model, installer::fmt_size(d.size));
+                    }
+                    for a in &report.detected_alonix {
+                        println!(
+                            "Detected Alonix {} on {} (EFI={}, ambiguous={}): {}",
+                            a.version, a.root_part, a.efi_part, a.ambiguous, a.reason
+                        );
+                    }
+                }
+            }
+            InstallBackendCommands::Plan {
+                mode,
+                disk,
+                root_part,
+                efi_part,
+                shrink_btrfs_part,
+                shrink_by,
+                create_part_size,
+                efi_size,
+                out,
+            } => {
+                let plan = installer::build_plan(
+                    &mode,
+                    &disk,
+                    root_part.as_deref(),
+                    efi_part.as_deref(),
+                    shrink_btrfs_part.as_deref(),
+                    shrink_by.as_deref(),
+                    create_part_size.as_deref(),
+                    efi_size.as_deref(),
+                )?;
+                let txt = serde_json::to_string_pretty(&plan)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+                if let Some(out_path) = out {
+                    std::fs::write(&out_path, &txt)?;
+                }
+                println!("{txt}");
+            }
+            InstallBackendCommands::Execute {
+                plan,
+                username,
+                hostname,
+                password_stdin,
+                offline_repo,
+                keyring,
+                repo_url,
+            } => {
+                let mut pw = String::new();
+                if password_stdin {
+                    std::io::stdin().read_to_string(&mut pw)?;
+                    pw = pw.trim_end_matches(&['\r', '\n'][..]).to_string();
+                }
+                if pw.is_empty() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "Non-empty password via --password-stdin is required",
+                    ));
+                }
+                installer::execute_plan(
+                    &plan,
+                    &username,
+                    &hostname,
+                    &pw,
+                    offline_repo.as_deref(),
+                    &keyring,
+                    repo_url.as_deref(),
+                )?;
+            }
+        },
         Commands::Status => {
             let build_info = std::fs::read_to_string(paths.system_dir.join("build-info"))
                 .unwrap_or_else(|_| "ALONIX_VERSION=dev\nALONIX_CHANNEL=local\nALONIX_REVISION=unknown\n".to_string());
