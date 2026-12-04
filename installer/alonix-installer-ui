@@ -52,7 +52,8 @@ window, .alonix-root {
   padding: 10px 12px;
   color: #a6e3a1;
 }
-button {
+button, combobox button {
+  background-image: none;
   background-color: #313244;
   color: #cdd6f4;
   border: 1px solid #45475a;
