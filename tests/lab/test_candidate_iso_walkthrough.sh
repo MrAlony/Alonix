@@ -304,7 +304,7 @@ test "$(pacman -Q alonix-core)" = "alonix-core 0.9.0-1"
 test ! -e /home/olduser/old_alonix.txt
 
 # Verify preserved Windows & Dusky partitions
-sudo mkdir -p /tmp/verify_p
+echo 'AlonixTest!23' | sudo -S mkdir -p /tmp/verify_p
 sudo mount -o ro /dev/vda1 /tmp/verify_p && test "$(cat /tmp/verify_p/EFI/Microsoft/Boot/bootmgfw.efi)" = "WIN_EFI_OK" && sudo umount /tmp/verify_p
 sudo mount -o ro /dev/vda2 /tmp/verify_p && test "$(cat /tmp/verify_p/AlonixCutover/backup/keep.txt)" = "KEEP_BACKUP_DATA" && sudo umount /tmp/verify_p
 sudo mount -o ro /dev/vda3 /tmp/verify_p && test "$(cat /tmp/verify_p/loader/entries/dusky.conf)" = "DUSKY_LOADER" && sudo umount /tmp/verify_p
