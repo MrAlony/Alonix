@@ -1,10 +1,10 @@
 {
   "channel": "stable",
-  "pkgver": "0.8.2",
+  "pkgver": "0.8.3",
   "pkgrel": "1",
-  "git_revision": "bee8a9f",
-  "package": "7be06a743400-alonix-core-0.8.2-1-x86_64.pkg.tar.zst",
-  "sha256": "7be06a743400d7444478221ffc9bbd840d84e0409528236dc7a11a5cfb732cdb",
-  "generation": "20261203T212347Z-0.8.2-1-50280",
-  "published_utc": "2026-12-03T21:23:48Z"
+  "git_revision": "7c3f42c",
+  "package": "457aadfb844e-alonix-core-0.8.3-1-x86_64.pkg.tar.zst",
+  "sha256": "457aadfb844eabbd1cf74c1b7794afbfec13ab1416a75d4ec2f56b86cc61a163",
+  "generation": "20261204T073747Z-0.8.3-1-488458",
+  "published_utc": "2026-12-04T07:37:47Z"
 }
