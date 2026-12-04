@@ -8,7 +8,7 @@ BASE_DISK="${LAB_DIR}/alonix-lab-base.qcow2"
 BASE_NVRAM="${LAB_DIR}/alonix-lab-base-VARS.fd"
 SSH_KEY="${ROOT_DIR}/tests/lab/.lab_id_ed25519"
 KEYRING="${ROOT_DIR}/packages/alonix-core/alonix-trusted.gpg"
-ISO_PATH="${LAB_DIR}/iso/alonix-0.9.0-1-x86_64.iso"
+ISO_PATH="${LAB_DIR}/iso/alonix-0.9.1-1-x86_64.iso"
 PKG_081_URL="https://mralony.github.io/Alonix/repo/stable/current/0d3f70ef9ad0-alonix-core-0.8.1-1-x86_64.pkg.tar.zst"
 SHOT_DIR="${ROOT_DIR}/tests/lab/screenshots"
 
@@ -227,7 +227,7 @@ sleep 0.5
 virsh send-key "$DOM_LIVE" KEY_ENTER
 sleep 2
 
-# Verify old_alonix.txt is untouched after cancellation
+# Verify old_alonix.txt is untouched after cancellation AND test pre-write safety stops
 agent_exec "$DOM_LIVE" '
 set -euo pipefail
 mkdir -p /tmp/chk_cancel
@@ -235,6 +235,34 @@ mount -o ro,subvol=@home /dev/vda6 /tmp/chk_cancel
 test "$(cat /tmp/chk_cancel/olduser/old_alonix.txt)" = "OLD_ALONIX_HOME"
 umount /tmp/chk_cancel
 echo "CANCEL_BEFORE_ERASURE_PRESERVED_OK"
+
+# Negative test 1: changed target_partuuid MUST abort before formatting
+python3 - <<PY
+import json
+p = json.load(open("/tmp/alonix-install-plan.json"))
+p["target_partuuid"] = "00000000-0000-0000-0000-000000000000"
+json.dump(p, open("/tmp/bad-partuuid-plan.json", "w"))
+PY
+if printf "AlonixTest!23\n" | /usr/bin/alonix install-backend execute --plan /tmp/bad-partuuid-plan.json --username alonix --hostname alonix-pc --password-stdin --offline-repo /opt/alonix/repo --keyring /usr/share/alonix/keyrings/alonix.gpg >/tmp/neg_uuid.log 2>&1; then
+  echo "FAIL: accepted changed target_partuuid!" >&2; exit 1
+fi
+grep -q "PARTUUID changed" /tmp/neg_uuid.log
+echo "PREWRITE_PARTUUID_MISMATCH_STOPPED_OK"
+
+# Negative test 2: missing/damaged offline signature or package MUST abort before formatting
+mkdir -p /tmp/bad_repo
+cp -a /opt/alonix/repo/SHA256SUMS /tmp/bad_repo/
+if printf "AlonixTest!23\n" | /usr/bin/alonix install-backend execute --plan /tmp/alonix-install-plan.json --username alonix --hostname alonix-pc --password-stdin --offline-repo /tmp/bad_repo --keyring /usr/share/alonix/keyrings/alonix.gpg >/tmp/neg_repo.log 2>&1; then
+  echo "FAIL: accepted missing SHA256SUMS.sig!" >&2; exit 1
+fi
+grep -q "missing SHA256SUMS or SHA256SUMS.sig" /tmp/neg_repo.log
+rm -rf /tmp/bad_repo /tmp/bad-partuuid-plan.json
+
+# Confirm old_alonix.txt is still untouched
+mount -o ro,subvol=@home /dev/vda6 /tmp/chk_cancel
+test "$(cat /tmp/chk_cancel/olduser/old_alonix.txt)" = "OLD_ALONIX_HOME"
+umount /tmp/chk_cancel
+echo "PREWRITE_OFFLINE_VERIFY_STOPPED_OK"
 '
 
 # Re-enter Welcome -> Mode -> Plan -> Account
@@ -300,8 +328,10 @@ ssh -i "$SSH_KEY" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHosts
 set -euo pipefail
 # Verify we booted from the newly installed root (not the live ISO!)
 test "$(findmnt -n -o SOURCE /)" = "/dev/vda6[/@]"
-test "$(pacman -Q alonix-core)" = "alonix-core 0.9.0-1"
+test "$(pacman -Q alonix-core)" = "alonix-core 0.9.1-1"
 test ! -e /home/olduser/old_alonix.txt
+test -x /usr/bin/alonix-wifi
+nmcli general status >/dev/null
 
 # Verify preserved Windows & Dusky partitions
 echo 'AlonixTest!23' | sudo -S mkdir -p /tmp/verify_p

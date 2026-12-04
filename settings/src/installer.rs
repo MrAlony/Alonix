@@ -1047,6 +1047,123 @@ pub fn execute_plan(
         ));
     }
 
+    // 0a. Pre-write offline repository authenticity & SHA-256 verification
+    if let Some(off_dir) = offline_repo {
+        let sha_file = off_dir.join("SHA256SUMS");
+        let sig_file = off_dir.join("SHA256SUMS.sig");
+        if !sha_file.is_file() || !sig_file.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "SAFETY STOP: offline repository {} is missing SHA256SUMS or SHA256SUMS.sig",
+                    off_dir.display()
+                ),
+            ));
+        }
+        let gpg_home = PathBuf::from(format!("/tmp/alonix-inst-gpg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&gpg_home);
+        fs::create_dir_all(&gpg_home)?;
+        let gpg_res = (|| -> io::Result<()> {
+            run_logged("gpg", &["--homedir", gpg_home.to_str().unwrap(), "--import", keyring.to_str().unwrap()], None)?;
+            run_logged("gpg", &["--homedir", gpg_home.to_str().unwrap(), "--verify", sig_file.to_str().unwrap(), sha_file.to_str().unwrap()], None)?;
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&gpg_home);
+        gpg_res?;
+
+        let sha_out = Command::new("sha256sum")
+            .args(["-c", "SHA256SUMS"])
+            .current_dir(off_dir)
+            .output()?;
+        if !sha_out.status.success() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "SAFETY STOP: offline package/database checksum verification failed in {}: {}",
+                    off_dir.display(),
+                    String::from_utf8_lossy(&sha_out.stderr).trim()
+                ),
+            ));
+        }
+        emit_log("Verified signed offline manifest (SHA256SUMS.sig) and all package/DB SHA-256 checksums.");
+    }
+
+    // 0b. Pre-write identity & ownership revalidation for replace-alonix
+    if plan.mode == "replace-alonix" {
+        let live = inspect_system()?;
+        let disk = live
+            .disks
+            .iter()
+            .find(|d| d.path == plan.disk && !d.is_live_media)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("SAFETY STOP: approved disk {} is missing or is live media", plan.disk),
+                )
+            })?;
+        let root_p = disk
+            .partitions
+            .iter()
+            .find(|p| p.path == plan.target_part)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("SAFETY STOP: approved root partition {} disappeared", plan.target_part),
+                )
+            })?;
+        let efi_p = disk
+            .partitions
+            .iter()
+            .find(|p| p.path == plan.efi_part)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("SAFETY STOP: approved EFI partition {} disappeared", plan.efi_part),
+                )
+            })?;
+        if !root_p.mountpoints.is_empty() || !efi_p.mountpoints.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "SAFETY STOP: approved root or EFI partition is currently mounted",
+            ));
+        }
+        if root_p.partuuid != plan.target_partuuid {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "SAFETY STOP: root {} PARTUUID changed (expected {}, found {})",
+                    plan.target_part, plan.target_partuuid, root_p.partuuid
+                ),
+            ));
+        }
+        if efi_p.partuuid != plan.efi_partuuid || (!plan.efi_fs_uuid.is_empty() && efi_p.uuid != plan.efi_fs_uuid) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "SAFETY STOP: EFI {} identity changed (expected PARTUUID={} UUID={}, found PARTUUID={} UUID={})",
+                    plan.efi_part, plan.efi_partuuid, plan.efi_fs_uuid, efi_p.partuuid, efi_p.uuid
+                ),
+            ));
+        }
+        let det = live
+            .detected_alonix
+            .iter()
+            .find(|a| a.root_part == plan.target_part && a.efi_part == plan.efi_part)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "SAFETY STOP: Alonix ownership correlation no longer matches approved root/EFI",
+                )
+            })?;
+        if det.ambiguous || det.efi_shared {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("SAFETY STOP: ambiguous Alonix ownership at execution time: {}", det.reason),
+            ));
+        }
+        emit_log("Revalidated approved disk, Alonix root, and dedicated EFI identities.");
+    }
+
     // 1. Partitioning
     emit_stage(1, 7, "partition", "Preparing disk partitions...");
     if plan.mode == "erase-disk" {
@@ -1093,6 +1210,20 @@ pub fn execute_plan(
             let _ = run_logged("umount", &[tmp_btrfs], None);
             let _ = fs::remove_dir(tmp_btrfs);
             res?;
+            let (_, actual_btrfs_bytes) = btrfs_dev_info(&sh.part_path)?;
+            if actual_btrfs_bytes > sh.new_part_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "SAFETY STOP: shrunk Btrfs member {} ({} B) exceeds target partition size ({} B); aborting before GPT resize",
+                        sh.part_path, actual_btrfs_bytes, sh.new_part_bytes
+                    ),
+                ));
+            }
+            emit_log(&format!(
+                "Verified post-shrink Btrfs member {} size ({} B) fits inside {} B partition.",
+                sh.part_path, actual_btrfs_bytes, sh.new_part_bytes
+            ));
             let new_end_arg = format!("{}B", sh.new_end_bytes);
             let pnum_str = sh.part_num.to_string();
             run_logged(
@@ -1127,8 +1258,10 @@ pub fn execute_plan(
         }
         run_logged("udevadm", &["settle"], None)?;
     }
-    plan.target_partuuid = capture("blkid", &["-s", "PARTUUID", "-o", "value", &plan.target_part])?.trim().to_string();
-    plan.efi_partuuid = capture("blkid", &["-s", "PARTUUID", "-o", "value", &plan.efi_part])?.trim().to_string();
+    if plan.mode != "replace-alonix" {
+        plan.target_partuuid = capture("blkid", &["-s", "PARTUUID", "-o", "value", &plan.target_part])?.trim().to_string();
+        plan.efi_partuuid = capture("blkid", &["-s", "PARTUUID", "-o", "value", &plan.efi_part])?.trim().to_string();
+    }
 
     // 2. Format
     emit_stage(2, 7, "format", "Formatting Alonix EFI & Btrfs root partitions...");
