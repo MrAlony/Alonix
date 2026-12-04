@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import threading
 
@@ -10,25 +11,34 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk
 
 
-def run_cmd(args, timeout=20):
-    return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+def run_cmd(args, timeout=25):
+    try:
+        return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args, 124, "", f"Timed out after {timeout}s running {' '.join(args)}")
+    except Exception as exc:
+        return subprocess.CompletedProcess(args, 1, "", str(exc))
 
 
 def check_sources():
-    """Independently check Alonix Release Source and Arch Repositories."""
+    """Independently check Alonix Release Source and Arch Repositories (never raises)."""
     out = run_cmd(["/usr/bin/alonix", "update"], timeout=30)
-    text = (out.stdout or "") + ("\n" + out.stderr if out.stderr else "")
-    conn = run_cmd(["nmcli", "networking", "connectivity", "check"]).stdout.strip().lower()
+    text = ((out.stdout or "") + ("\n" + out.stderr if out.stderr else "")).strip()
+    if out.returncode == 124 and not text:
+        text = "Update check timed out after 30s. Check network connectivity and retry."
+    conn_res = run_cmd(["nmcli", "networking", "connectivity", "check"], timeout=8)
+    conn = conn_res.stdout.strip().lower() if conn_res.returncode == 0 else "unknown"
     busy = Path("/var/lib/pacman/db.lck").exists()
     pending = Path("/etc/alonix/repo-pending").exists()
-    return out.returncode, text.strip(), conn, busy, pending
+    return out.returncode, text, conn, busy, pending
 
 
 class UpdaterWindow(Gtk.Window):
     def __init__(self):
         super().__init__(title="Alonix Update")
-        self.set_default_size(580, 480)
+        self.set_default_size(620, 500)
         self.set_border_width(16)
+        self._busy_op = False
 
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         self.add(root)
@@ -58,6 +68,11 @@ class UpdaterWindow(Gtk.Window):
         self.apply_btn.connect("clicked", self.on_apply)
         btn_bar.pack_start(self.apply_btn, False, False, 0)
 
+        self.welcome_btn = Gtk.Button(label="Open Welcome")
+        self.welcome_btn.set_no_show_all(True)
+        self.welcome_btn.connect("clicked", lambda *_: subprocess.Popen(["/usr/bin/alonix-welcome"]))
+        btn_bar.pack_end(self.welcome_btn, False, False, 0)
+
         exp = Gtk.Expander(label="View details")
         exp.set_expanded(True)
         scroll = Gtk.ScrolledWindow()
@@ -72,26 +87,39 @@ class UpdaterWindow(Gtk.Window):
         self.refresh()
 
     def refresh(self):
+        if self._busy_op:
+            return
+        self._busy_op = True
         self.recheck_btn.set_sensitive(False)
         self.apply_btn.set_sensitive(False)
         self.summary_lbl.set_text("Checking Alonix release source and Arch repositories...")
         threading.Thread(target=self._worker_check, daemon=True).start()
 
     def _worker_check(self):
-        rc, text, conn, busy, pending = check_sources()
+        try:
+            rc, text, conn, busy, pending = check_sources()
+        except Exception as exc:
+            rc, text, conn, busy, pending = 1, f"Unexpected check error: {exc}", "unknown", False, False
         GLib.idle_add(self._apply_check, rc, text, conn, busy, pending)
 
     def _apply_check(self, rc, text, conn, busy, pending):
+        self._busy_op = False
         self.recheck_btn.set_sensitive(True)
         self.log_view.get_buffer().set_text(text)
-        offline = conn in ("none", "unknown", "limited", "portal")
-        self.wifi_btn.set_visible(offline)
+        offline = conn in ("none", "limited", "portal")
+        self.wifi_btn.set_visible(offline or rc == 124 or "unreachable" in text.lower())
         if busy:
             self.summary_lbl.set_text("Package manager is busy (/var/lib/pacman/db.lck exists). Wait or retry.")
+            self.apply_btn.set_sensitive(False)
         elif pending:
             self.summary_lbl.set_text("Alonix release source is not configured (/etc/alonix/repo-pending). Apply offline repair or configure [alonix-lab].")
+            self.apply_btn.set_sensitive(False)
         elif offline:
             self.summary_lbl.set_text("Network is offline or limited. Connect to Wi-Fi to check and install updates.")
+            self.apply_btn.set_sensitive(False)
+        elif rc == 124:
+            self.summary_lbl.set_text("Update check timed out. Check your connection and click Check Again.")
+            self.apply_btn.set_sensitive(True)
         elif rc == 0:
             self.summary_lbl.set_text("Source check completed. Review Alonix Release Source and Arch Repositories below.")
             self.apply_btn.set_sensitive(True)
@@ -100,8 +128,108 @@ class UpdaterWindow(Gtk.Window):
             self.apply_btn.set_sensitive(True)
         return False
 
+    def _prompt_password(self):
+        dlg = Gtk.Dialog(title="Administrator Authorization Required", transient_for=self, flags=0)
+        dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_OK, Gtk.ResponseType.OK)
+        box = dlg.get_content_area()
+        box.set_border_width(12)
+        box.set_spacing(8)
+        lbl = Gtk.Label(label="Enter your user password to install system and Alonix updates:")
+        lbl.set_line_wrap(True)
+        box.add(lbl)
+        entry = Gtk.Entry()
+        entry.set_visibility(False)
+        entry.set_activates_default(True)
+        box.add(entry)
+        dlg.set_default_response(Gtk.ResponseType.OK)
+        dlg.show_all()
+        resp = dlg.run()
+        pw = entry.get_text() if resp == Gtk.ResponseType.OK else None
+        dlg.destroy()
+        return pw
+
     def on_apply(self, *_):
-        subprocess.Popen(["kitty", "--hold", "/usr/bin/alonix", "update", "--apply"])
+        if self._busy_op:
+            return
+        if Path("/var/lib/pacman/db.lck").exists():
+            self.summary_lbl.set_text("Package manager is busy (/var/lib/pacman/db.lck exists). Wait and try again.")
+            return
+
+        # Test whether passwordless sudo is already cached; otherwise prompt securely in GTK
+        pw = None
+        if subprocess.run(["sudo", "-n", "true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+            pw = self._prompt_password()
+            if not pw:
+                self.summary_lbl.set_text("Update cancelled — authorization was not provided.")
+                return
+
+        self._busy_op = True
+        self.recheck_btn.set_sensitive(False)
+        self.apply_btn.set_sensitive(False)
+        self.summary_lbl.set_text("Installing updates (downloading & verifying signed packages)...")
+        self.log_view.get_buffer().set_text("Starting Alonix & Arch system update...\n")
+        threading.Thread(target=self._worker_apply, args=(pw,), daemon=True).start()
+
+    def _append_log(self, chunk):
+        buf = self.log_view.get_buffer()
+        buf.insert(buf.get_end_iter(), chunk)
+        return False
+
+    def _worker_apply(self, pw):
+        rc = 1
+        out_lines = []
+        try:
+            if pw is not None:
+                auth = subprocess.run(
+                    ["sudo", "-S", "-k", "-v"],
+                    input=pw + "\n",
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                if auth.returncode != 0:
+                    GLib.idle_add(self._apply_done, 1, "Authorization failed. Check your password and try again.")
+                    return
+
+            proc = subprocess.Popen(
+                ["sudo", "pacman", "-Syu", "--noconfirm"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            for line in proc.stdout:
+                out_lines.append(line)
+                GLib.idle_add(self._append_log, line)
+            rc = proc.wait(timeout=600)
+            if rc == 0 and Path("/usr/bin/alonix").exists():
+                sync = subprocess.run(["/usr/bin/alonix", "sync-system"], capture_output=True, text=True, timeout=60)
+                if sync.stdout:
+                    GLib.idle_add(self._append_log, sync.stdout)
+                if sync.stderr:
+                    GLib.idle_add(self._append_log, sync.stderr)
+                if sync.returncode != 0:
+                    rc = sync.returncode
+        except subprocess.TimeoutExpired:
+            GLib.idle_add(self._apply_done, 124, "Update timed out. Check network/pacman.log and click Check Again.")
+            return
+        except Exception as exc:
+            GLib.idle_add(self._apply_done, 1, f"Update failed: {exc}")
+            return
+
+        if rc == 0:
+            ver = run_cmd(["pacman", "-Q", "alonix-core"], timeout=5).stdout.strip()
+            GLib.idle_add(self._apply_done, 0, f"Updates installed successfully ({ver}).")
+        else:
+            GLib.idle_add(self._apply_done, rc, f"Update failed (exit {rc}). Review details below and retry.")
+
+    def _apply_done(self, rc, msg):
+        self._busy_op = False
+        self.recheck_btn.set_sensitive(True)
+        self.apply_btn.set_sensitive(True)
+        self.summary_lbl.set_text(msg)
+        if rc == 0:
+            self.welcome_btn.set_visible(True)
+        return False
 
 
 def main():

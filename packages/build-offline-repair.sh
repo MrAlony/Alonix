@@ -27,8 +27,8 @@ REPAIR_PKGS=(
 TMP_DB="$(mktemp -d)"
 mkdir -p "${TMP_DB}/sync" "${TMP_DB}/local"
 chmod 777 "$TMP_DB" "${TMP_DB}/sync" "${TMP_DB}/local"
-trap 'echo 1234 | sudo -S rm -rf "$TMP_DB" 2>/dev/null || true' EXIT
-echo 1234 | sudo -S pacman -Syw --noconfirm --cachedir "$OUT_DIR" --dbpath "$TMP_DB" "${REPAIR_PKGS[@]}"
+trap 'sudo rm -rf "$TMP_DB" 2>/dev/null || true' EXIT
+sudo pacman -Syw --noconfirm --cachedir "$OUT_DIR" --dbpath "$TMP_DB" "${REPAIR_PKGS[@]}"
 sudo chown -R "$(id -u):$(id -g)" "$OUT_DIR"
 repo-add "${OUT_DIR}/alonix-repair.db.tar.zst" "${OUT_DIR}"/*.pkg.tar.zst >/dev/null
 (cd "$OUT_DIR" && sha256sum *.pkg.tar.zst alonix-repair.db.tar.zst > SHA256SUMS)
